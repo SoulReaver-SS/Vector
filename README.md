@@ -1,5 +1,10 @@
 <img width="1293" height="646" alt="GitHub-Repo-Graphics-Header" src="./assets/github_header_readme.png"/>
 
+> **Unofficial fork: pets inside Vector.** This branch adds a pet that flies around inside Vector's own window.
+> **[Watch the demo video](https://github.com/SoulReaver-SS/Vector/releases/download/pet-demo/pet-demo.mp4)** (76 seconds, 11 MB, with sound)
+>
+> The robot in the video is a fan project, not affiliated with or endorsed by the owners of the game it comes from. Its pictures and sounds are not in this repository: Vector loads a pet from a folder on your PC, so it can be any character.
+
 <p align="center">
   <a href="https://github.com/VectorPrivacy/Vector/releases/latest"><img src="https://img.shields.io/badge/Linux-5E5E5E?style=flat&logo=linux&logoColor=33DB98" alt="Linux"/></a>
   <a href="https://github.com/VectorPrivacy/Vector/releases/latest"><img src="https://img.shields.io/badge/macOS-5E5E5E?style=flat&logo=apple&logoColor=33DB98" alt="macOS"/></a>
