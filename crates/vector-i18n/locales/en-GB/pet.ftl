@@ -69,6 +69,12 @@ pet-sound-weapons = Weapons
 pet-sound-movement = Movement
 # The steady sound it makes while it flies.
 pet-sound-hum = Hum
+# What its sound does while another window is in front.
+pet-sound-away = In the Background
+pet-sound-away-quiet = Quiet
+# Hidden is minimised or in the tray, not just behind another window.
+pet-sound-away-hidden = Quiet When Hidden
+pet-sound-away-on = Keep Playing
 pet-light = Lights
 # The heading over how bright they are.
 pet-light-lamps = Headlights

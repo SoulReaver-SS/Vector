@@ -166,6 +166,8 @@ pub struct Pet {
     last: Instant,
     fetching: Option<Task<()>>,
     wake: Option<Task<()>>,
+    /// What keeps it going while Vector is hidden.
+    unseen: Option<Task<()>>,
 }
 
 impl Pet {
@@ -193,10 +195,16 @@ impl Pet {
             last: Instant::now(),
             fetching: None,
             wake: None,
+            unseen: None,
         };
         pet.load(cx);
-        // Minimized, it is never drawn, and what was playing would go on.
+        // Hidden, it is never drawn, and what was playing would go on.
         cx.observe_window_activation(window, |pet, window, _| pet.keep_sound(window)).detach();
+        cx.observe_window_visibility(window, |pet, _, window, cx| {
+            pet.keep_sound(window);
+            pet.keep_flying(window, cx);
+        })
+        .detach();
         pet
     }
 
@@ -533,10 +541,36 @@ impl Pet {
         }
     }
 
-    /// The steady sound of it flying, louder the faster it goes. Everything falls silent while
-    /// Vector isn't the window in use, or during a call.
+    /// Goes on by a clock of its own while Vector is hidden, if it is to be heard then.
+    fn keep_flying(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let unseen = self.options.away == 2 && !window.visibility().is_visible();
+        self.unseen = unseen.then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(IDLE_FRAME).await;
+                    let on = this.update_in(cx, |pet, window, cx| {
+                        // A call or the lock screen may have come meanwhile.
+                        pet.hush = pet.app.upgrade().is_none_or(|app| app.read(cx).pet_hushed());
+                        pet.advance(window, cx);
+                        pet.keep_sound(window);
+                    });
+                    if on.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+    }
+
+    /// The steady sound of it flying, louder the faster it goes. Everything falls silent during a
+    /// call, and while Vector isn't in front unless it is to play on.
     fn keep_sound(&mut self, window: &Window) {
-        let quiet = self.hush || !window.is_window_active() || self.options.muted;
+        let away = match self.options.away {
+            0 => !window.is_window_active(),
+            1 => !window.visibility().is_visible(),
+            _ => false,
+        };
+        let quiet = self.hush || away || self.options.muted;
         let Some(l) = &self.loaded else { return };
         let Some(s) = &l.sounds else { return };
         let turned = quiet != self.quiet;

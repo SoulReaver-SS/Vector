@@ -23,6 +23,8 @@ pub struct Options {
     pub weapons: u32,
     pub movement: u32,
     pub hum: u32,
+    /// Its sound while Vector isn't in front: 0 none, 1 until Vector is hidden, 2 all of it.
+    pub away: u8,
     /// Off, faint, normal, bright.
     pub lamps: u8,
     /// How far they reach: 0 to 2.
@@ -52,6 +54,7 @@ impl Default for Options {
             weapons: 100,
             movement: 100,
             hum: 100,
+            away: 0,
             lamps: 2,
             reach: 1,
             searchlight: true,
@@ -79,7 +82,7 @@ impl Options {
         for v in [&mut o.volume, &mut o.voice, &mut o.weapons, &mut o.movement, &mut o.hum] {
             *v = (*v).min(100);
         }
-        (o.lamps, o.reach, o.gauge) = (o.lamps.min(3), o.reach.min(2), o.gauge.min(2));
+        (o.lamps, o.reach, o.gauge, o.away) = (o.lamps.min(3), o.reach.min(2), o.gauge.min(2), o.away.min(2));
         o.habits.countdown = o.habits.countdown.min(120);
         (o.habits.berth, o.habits.restless) = (o.habits.berth.min(2), o.habits.restless.min(2));
         o
@@ -132,7 +135,8 @@ mod tests {
         o.habits.edges = true;
         assert_eq!(Options::read(&serde_json::to_string(&o).unwrap()), o);
         assert_eq!(Options::read("{"), Options::default());
-        let odd = Options::read(r#"{"size":7,"lamps":9,"volume":400,"habits":{"temper":"calm"}}"#);
-        assert_eq!((odd.size, odd.lamps, odd.volume, odd.habits.temper), (100, 3, 100, crate::pet::Temper::Calm));
+        let odd = Options::read(r#"{"size":7,"lamps":9,"away":9,"volume":400,"habits":{"temper":"calm"}}"#);
+        assert_eq!((odd.size, odd.lamps, odd.away, odd.volume), (100, 3, 2, 100));
+        assert_eq!(odd.habits.temper, crate::pet::Temper::Calm);
     }
 }

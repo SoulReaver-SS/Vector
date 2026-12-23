@@ -21,11 +21,16 @@ impl VectorApp {
             return None;
         }
         let app = cx.entity().downgrade();
-        let hush = self.call.live() || self.voice.session.is_some();
+        let hush = self.pet_hushed();
         let pet = self.pet.get_or_insert_with(|| cx.new(|cx| Pet::new(app, window, cx))).clone();
         pet.update(cx, |p, _| p.hush = hush);
         let layer = AnyView::from(pet).cached(StyleRefinement::default().size_full());
         Some(deferred(div().absolute().inset_0().child(layer)).with_priority(LAYER).into_any_element())
+    }
+
+    /// It keeps quiet during a call, and where it isn't shown.
+    pub(crate) fn pet_hushed(&self) -> bool {
+        !matches!(self.screen, Screen::Main) || self.call.live() || self.voice.session.is_some()
     }
 
     /// Someone else's message came in: the pet looks where it shows, the open chat or the list.
@@ -243,6 +248,8 @@ fn sound(o: &Options) -> Vec<Row> {
         (t::pet_sound_hum(), |o| &mut o.hum),
     ];
     rows.extend(kinds.into_iter().map(|(label, of)| sub(label, volumes(o, [0, 25, 50, 75, 100], of))));
+    let away = [t::pet_sound_away_quiet(), t::pet_sound_away_hidden(), t::pet_sound_away_on()];
+    rows.extend([line(), sub(t::pet_sound_away(), steps(o, away, |o| &mut o.away))]);
     rows
 }
 
