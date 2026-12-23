@@ -231,7 +231,7 @@ const fn t(
 }
 
 /// `Display.svelte`'s rows in widescreen.
-pub const DISPLAY: [Toggle; 8] = [
+pub const DISPLAY: [Toggle; 9] = [
     t("ws_nav", t::settings_toggle_ws_nav, "startMenu", Home::Device("start", "navbar", true), "navigation"),
     t("display_image_types", t::settings_toggle_display_image_types, "imageTypes", Home::Sql(false), "chat"),
     t("chat_bg_enabled", t::settings_toggle_chat_bg_enabled, "chatBg", Home::Sql(true), "chat"),
@@ -240,6 +240,7 @@ pub const DISPLAY: [Toggle; 8] = [
     t("autocorrect", t::settings_toggle_autocorrect, "autocorrect", Home::Sql(true), "composer"),
     t("send_on_enter", t::settings_toggle_send_on_enter, "sendOnEnter", Home::Device("true", "false", true), "composer"),
     t("floating_player", t::settings_toggle_floating_player, "floatingPlayer", Home::Sql(true), "media"),
+    t(crate::pet::ON_KEY, t::settings_toggle_pet, "pet", Home::Device("true", "false", true), "pet"),
 ];
 
 /// Accessibility's Autoplay rows.
@@ -387,6 +388,7 @@ pub fn help(key: &str) -> Option<(SharedString, String)> {
         "autocorrect" => (t::settings_help_autocorrect(), t::settings_help_autocorrect_text()),
         "sendOnEnter" => (t::settings_help_send_on_enter(), t::settings_help_send_on_enter_text()),
         "floatingPlayer" => (t::settings_help_floating_player(), t::settings_help_floating_player_text()),
+        "pet" => (t::settings_help_pet(), t::settings_help_pet_text()),
         "autoplayGifs" => (t::settings_help_autoplay_gifs(), t::settings_help_autoplay_gifs_text()),
         "autoplayEmoji" => (t::settings_help_autoplay_emoji(), t::settings_help_autoplay_emoji_text()),
         "relays" => (t::settings_help_relays(), t::settings_help_relays_text()),
@@ -998,6 +1000,7 @@ fn group_name(id: &str) -> SharedString {
         "chat" => t::settings_group_chat(),
         "composer" => t::settings_group_composer(),
         "media" => t::settings_group_media(),
+        "pet" => t::settings_group_pet(),
         "chat-list" => t::settings_group_chat_list(),
         "tray" => t::settings_group_tray(),
         "startup" => t::settings_group_startup(),
@@ -1677,7 +1680,7 @@ fn display_block(s: &Settings, on: &OnAct) -> AnyElement {
     } else {
         DISPLAY.iter().collect()
     };
-    for t in rows {
+    for t in rows.into_iter().filter(|t| t.key != crate::pet::ON_KEY || crate::pet::available()) {
         if t.group != last {
             col = col.child(group_label(&group_name(t.group), false));
             last = t.group;

@@ -66,6 +66,7 @@ settings-group-navigation = Navigation
 settings-group-chat = Chat
 settings-group-composer = Composer
 settings-group-media = Media
+settings-group-pet = Pet
 settings-group-chat-list = Chat List
 settings-group-auto-lock = Auto-Lock
 settings-group-appearance = Appearance
@@ -83,6 +84,8 @@ settings-toggle-time-suggestions = Time Suggestions
 settings-toggle-autocorrect = Autocorrect
 settings-toggle-send-on-enter = Send on Enter
 settings-toggle-floating-player = Floating Player
+# A small character that flies about over the window.
+settings-toggle-pet = Show Pet
 settings-toggle-cc-rail-hidden = Hide Community Rail
 settings-toggle-web-previews = Display Web Previews
 settings-toggle-strip-tracking = Prevent URL Tracking

@@ -100,6 +100,8 @@ pub struct VectorApp {
     unread_jump: Option<UnreadJump>,
     screen: Screen,
     pub(crate) panes: crate::pane::Panes,
+    #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+    pet: Option<Entity<crate::pet::Pet>>,
     /// This build is older than the account's database: (this build, the one it needs).
     downgrade: Option<(String, String)>,
     /// A first launch setting itself up in the system's language, over the booting frame.
@@ -581,6 +583,8 @@ pub(super) enum BotTarget {
 /// What a context menu row does.
 enum MenuAct {
     FoldRail,
+    #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+    Pet(crate::pet::Act),
     /// Favourite or unfavourite a GIF picked from the picker, by link.
     FavGif(String),
     /// Pick this account's live status.
@@ -846,6 +850,9 @@ enum CallGo {
     Accept,
 }
 
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
+#[path = "ui_pet.rs"]
+mod pet_ops;
 #[path = "ui_art.rs"]
 mod art_ops;
 #[path = "ui_keys.rs"]
@@ -1291,6 +1298,8 @@ impl VectorApp {
         Self {
             screen: Screen::Main,
             panes: crate::pane::Panes::new(cx),
+            #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+            pet: None,
             downgrade: None,
             lang_setup: None,
             protecting: None,
@@ -2663,6 +2672,8 @@ impl VectorApp {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
                 self.show_toast(&t::copied_link(), cx);
             }
+            #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+            MenuAct::Pet(act) => self.pet_act(act, cx),
             MenuAct::NewMessage => self.open_new_chat(window, cx),
             MenuAct::SearchHere => self.open_search(true, window, cx),
             MenuAct::AddFriend => {
@@ -4942,6 +4953,10 @@ impl VectorApp {
                     && (self.gap.is_some() || !self.timeline.is_following_tail());
                 if below {
                     self.unread_below += 1;
+                }
+                #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+                if name == "message_new" && !msg.mine {
+                    self.pet_notices(self.open.as_deref() == Some(chat_id.as_str()), window, cx);
                 }
                 if name == "message_new" && !msg.mine {
                     let sender = msg.npub.clone().unwrap_or_else(|| chat_id.clone());
@@ -8895,6 +8910,10 @@ impl VectorApp {
         let pick = self.nexus_picker_view(window, cx);
         let perm = self.perm_prompt_view(window, cx);
         let publish = self.publish_view(window, cx);
+        #[cfg(not(any(target_family = "wasm", target_os = "android")))]
+        let pet = self.pet_view(cx);
+        #[cfg(any(target_family = "wasm", target_os = "android"))]
+        let pet: Option<gpui::AnyElement> = None;
         let root = div()
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|_, _: &crate::composer::Tab, window, cx| keyboard_step(false, window, cx)))
@@ -9716,6 +9735,7 @@ impl VectorApp {
                 );
                 gpui::deferred(div().absolute().inset_0().child(menu)).with_priority(8)
             }))
+            .children(pet)
             .children(self.video_full_overlay(window, cx))
             .children(self.menu.as_ref().map(|(at, items, _)| {
                 let pick = cx.entity().downgrade();
@@ -23161,6 +23181,9 @@ impl VectorApp {
                 match t.home {
                     Home::Device(yes, no, _) => {
                         backend::device::set(key, if value { yes } else { no });
+                        if key == crate::pet::ON_KEY {
+                            crate::pet::set_on(value);
+                        }
                         if key == crate::tray::ENABLED_KEY {
                             crate::tray::sync();
                         }

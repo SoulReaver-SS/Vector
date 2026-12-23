@@ -43,6 +43,11 @@ mod clipedit;
 #[cfg(not(all(feature = "video", not(target_family = "wasm"))))]
 #[path = "clipedit_off.rs"]
 mod clipedit;
+#[cfg(not(any(target_family = "wasm", target_os = "android")))]
+mod pet;
+#[cfg(any(target_family = "wasm", target_os = "android"))]
+#[path = "pet_off.rs"]
+mod pet;
 mod commsettings;
 mod coretext;
 mod community;
@@ -403,12 +408,14 @@ pub fn run() {
     let packs = fixtures.is_none().then(|| lang::packs_dir(&data_dir));
     let translation = fixtures.is_none().then(|| data_dir.join("translation"));
     let vision_dir = data_dir.clone();
+    let pets_dir = data_dir.clone();
     let events = fixtures.is_none().then(|| backend::start(data_dir));
     lang::init(packs);
     backend::translate::init(translation);
     // A devctl fixture window pointed at a local model server sets Vector Vision up too.
     let vision_fixture = cfg!(feature = "devctl") && std::env::var_os("VECTOR_VISION_BASE").is_some();
     backend::vision::init((fixtures.is_none() || vision_fixture).then(|| vision_dir));
+    pet::init(fixtures.is_none().then_some(pets_dir));
     log::info!("core started");
 
     let os_links = links_tx.clone();

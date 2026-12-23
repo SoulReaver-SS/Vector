@@ -54,7 +54,7 @@ struct Cached {
 // Keyed by the sound itself, so it holds nothing an account owns.
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
-fn device_rate() -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
+pub(crate) fn device_rate() -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or("No output device found")?; // i18n-exempt: logged only
@@ -64,7 +64,7 @@ fn device_rate() -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> 
     Ok((device, config))
 }
 
-fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<(Vec<f32>, u32), String> {
+pub(crate) fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<(Vec<f32>, u32), String> {
     let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = ext {
@@ -135,7 +135,7 @@ fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<(Vec<f32>, u32), String> 
     Ok((out, rate))
 }
 
-fn resample(samples: Vec<f32>, from: u32, to: u32) -> Vec<f32> {
+pub(crate) fn resample(samples: Vec<f32>, from: u32, to: u32) -> Vec<f32> {
     if from == to {
         samples
     } else {

@@ -1,0 +1,106 @@
+name: Vector pets (Windows)
+
+# This branch's own build: the tests, and a vector-app.exe to unpack and run beside an installed
+# Vector with its own --data-dir. Not signed, not a setup file, and never a release.
+on:
+  push:
+    branches: [pets]
+    paths:
+      - 'crates/**'
+      - '.github/workflows/pets.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pets-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: 1.98.0
+  CARGO_TERM_COLOR: never
+  # No FFmpeg on the runner, as in desktop.yaml's build: video attachments draw as files.
+  FEATURES: --no-default-features --features tor,i2p
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [app, tests]
+    name: ${{ matrix.job }}
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: crates/vector-app
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Prepare the runner
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          $drive = Split-Path -Qualifier $env:GITHUB_WORKSPACE
+          echo "CARGO_TARGET_DIR=$drive\t" >> $env:GITHUB_ENV
+
+      # Whisper builds its Vulkan backend on x64 Windows, as in desktop.yaml.
+      - name: Cache Vulkan
+        id: vulkan-cache
+        uses: actions/cache@v5
+        with:
+          path: C:\vcpkg\installed
+          key: vulkan-x64-windows-headers-loader-spirv-tools-glslc
+
+      - name: Install Vulkan SDK
+        if: steps.vulkan-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: .
+        run: |
+          vcpkg install vulkan:x64-windows vulkan-headers:x64-windows vulkan-loader:x64-windows spirv-tools:x64-windows
+          Invoke-WebRequest -Uri "https://jskitty.com/glslc.exe" -OutFile "glslc.exe"
+          $vcpkgBin = "C:\vcpkg\installed\x64-windows\bin"
+          New-Item -ItemType Directory -Force -Path $vcpkgBin
+          Move-Item "glslc.exe" "$vcpkgBin\glslc.exe" -Force
+
+      - name: Vulkan environment
+        shell: pwsh
+        run: |
+          echo "VULKAN_SDK=C:\vcpkg\installed\x64-windows" >> $env:GITHUB_ENV
+          echo "CMAKE_PREFIX_PATH=C:\vcpkg\installed\x64-windows" >> $env:GITHUB_ENV
+          echo "C:\vcpkg\installed\x64-windows\bin" >> $env:GITHUB_PATH
+
+      # Kept when the build fails too: the dependencies are most of the work.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/vector-app -> ../../../../t
+          key: pets-${{ matrix.job }}
+          cache-on-failure: true
+
+      - name: Tests
+        if: matrix.job == 'tests'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path ../vector-i18n/Cargo.toml
+          cargo test --locked $FEATURES --lib
+
+      - name: Build
+        if: matrix.job == 'app'
+        shell: bash
+        env:
+          CARGO_PROFILE_FASTREL_DEBUG: 'false'
+          CARGO_PROFILE_FASTREL_STRIP: 'true'
+        run: cargo build --locked --profile fastrel $FEATURES
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.job == 'app'
+        with:
+          name: vector-pets-windows
+          path: ${{ env.CARGO_TARGET_DIR }}/fastrel/vector-app.exe
+          if-no-files-found: error
+          retention-days: 14
