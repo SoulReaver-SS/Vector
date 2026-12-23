@@ -17,7 +17,7 @@ pub const MANIFEST: &str = "pet.json";
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_FILES: usize = 2000;
 const MAX_TOTAL: usize = 96 * 1024 * 1024;
-const MAX_SIDE: u32 = 1024;
+pub const MAX_SIDE: u32 = 1024;
 /// Ready pictures kept: a few turns of the rotor at every nearby tilt.
 const KEPT: usize = 160;
 /// Steps a fading picture goes through.
@@ -44,6 +44,14 @@ pub struct Effects {
     pub smoke: Vec<String>,
     /// What it breaks into: each piece's pictures, one per turn.
     pub pieces: Vec<Vec<String>>,
+    /// The light it throws, drawn behind it: a picture per heading, with `{heading}` filled in.
+    pub light: Option<String>,
+    /// How far the `light` pictures reach across, in the same pixels as `cell`.
+    pub light_size: f32,
+    /// Its lamps' own glow, drawn over it: a picture per heading, the size of `frames`.
+    pub lamps: Option<String>,
+    /// A beam pointing up from the middle of its bottom edge, laid from `eye` to what it aims at.
+    pub searchlight: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -105,6 +113,10 @@ pub struct Strips {
     pub holes: Strip,
     pub smoke: Strip,
     pub pieces: Vec<Strip>,
+    /// One per heading, or none.
+    pub light: Strip,
+    pub lamps: Strip,
+    pub searchlight: Option<u16>,
 }
 
 pub struct Pack {
@@ -114,6 +126,8 @@ pub struct Pack {
     pub headings: usize,
     pub phases: usize,
     pub spin: f32,
+    /// How many times the body's width its light is.
+    pub light_wide: f32,
     pub eye: Vec<[f32; 2]>,
     pub muzzle: Vec<[f32; 2]>,
     /// Calm, alert, tamed: where each look's pictures start.
@@ -208,6 +222,9 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
     };
     let looks = [calm, other(&m.looks.alert)?, other(&m.looks.tamed)?];
     let e = &m.effects;
+    let each_heading = |name: &Option<String>| -> Vec<String> {
+        name.iter().flat_map(|n| (0..m.headings).map(move |h| n.replace("{heading}", &h.to_string()))).collect()
+    };
     let strips = Strips {
         explosion: from.strip(&mut art, &e.explosion)?,
         flash: from.strip(&mut art, &e.flash)?,
@@ -215,6 +232,9 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
         holes: from.strip(&mut art, &e.holes)?,
         smoke: from.strip(&mut art, &e.smoke)?,
         pieces: e.pieces.iter().map(|p| from.strip(&mut art, p)).collect::<Result<_, _>>()?,
+        light: from.strip(&mut art, &each_heading(&e.light))?,
+        lamps: from.strip(&mut art, &each_heading(&e.lamps))?,
+        searchlight: e.searchlight.as_ref().map(|n| from.picture(&mut art, n)).transpose()?,
     };
     let mut clips = Clips::new();
     for cue in Cue::ALL {
@@ -231,6 +251,7 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
         headings: m.headings,
         phases: m.phases,
         spin: m.spin.clamp(0., 120.),
+        light_wide: (m.effects.light_size / m.cell).clamp(1., 6.),
         eye: per_heading(m.eye),
         muzzle: per_heading(m.muzzle),
         looks,
@@ -376,6 +397,24 @@ mod tests {
         assert!(pack.muzzle.is_empty() && pack.strips.explosion.is_empty());
         assert!(pack.art.get(0, 16, 30, 3).is_some() && pack.art.get(7, 16, 0, OPAQUE).is_none());
         assert_eq!(list(dir.parent().unwrap()).iter().filter(|(n, _)| dir.ends_with(n)).count(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn light_comes_one_picture_a_heading() {
+        let dir = tempfile_dir("lights");
+        for name in ["a_0_0", "a_1_0", "l0", "l1", "s"] {
+            std::fs::write(dir.join(format!("{name}.png")), png(8, |_, _| [255, 200, 90, 128])).unwrap();
+        }
+        std::fs::write(
+            dir.join(MANIFEST),
+            r#"{"name":"Lamp","cell":8,"frames":"{look}_{heading}_{phase}.png","looks":{"calm":"a"},"headings":2,"phases":1,
+                "effects":{"light":"l{heading}.png","light_size":24,"searchlight":"s.png"}}"#,
+        )
+        .unwrap();
+        let pack = load(&dir).unwrap();
+        assert_eq!((pack.strips.light.len(), pack.strips.lamps.len()), (2, 0));
+        assert!(pack.strips.searchlight.is_some() && pack.light_wide == 3.);
         std::fs::remove_dir_all(dir).ok();
     }
 

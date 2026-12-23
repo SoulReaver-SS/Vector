@@ -33,6 +33,7 @@ const SIZE_KEY: &str = "pet_size";
 const SOUND_KEY: &str = "pet_sound";
 const TEMPER_KEY: &str = "pet_temper";
 const THROUGH_KEY: &str = "pet_through";
+const LIGHT_KEY: &str = "pet_light";
 /// Sizes offered, in percent of the pack's own.
 pub const SIZES: [u32; 5] = [50, 75, 100, 125, 150];
 
@@ -41,17 +42,27 @@ const HOLE_SECS: f32 = 25.;
 const SHOT_EVERY: f32 = 0.095;
 /// A pointer left alone this long is no longer worth a visit.
 const POINTER_SECS: f32 = 90.;
+/// The searchlight comes up over this long.
+const LIT_SECS: f32 = 0.4;
+/// The projection slot the searchlight is laid out through; the badge card has the first six.
+const BEAM_SLOT: u8 = gpui::PROJECTION_SLOTS as u8;
+/// The searchlight's side before it is laid out, which has to fit in the window.
+const BEAM_FLAT: f32 = 128.;
 /// The gap between draws while nobody is at the window.
 const IDLE_FRAME: Duration = Duration::from_millis(50);
 
 static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
-static ON: AtomicBool = AtomicBool::new(true);
+static ON: OnceLock<AtomicBool> = OnceLock::new();
 
-/// Where packs are looked for; `VECTOR_PETS` names another folder.
-pub fn init(data_dir: Option<PathBuf>) {
-    let root = std::env::var_os("VECTOR_PETS").map(PathBuf::from).or_else(|| data_dir.map(|d| d.join("pets")));
+/// The folder packs are looked for in; `VECTOR_PETS` names another.
+pub fn init(dir: Option<PathBuf>) {
+    let root = std::env::var_os("VECTOR_PETS").map(PathBuf::from).or(dir);
     ROOT.set(root.filter(|r| !pack::list(r).is_empty())).ok();
-    ON.store(device::get(ON_KEY).is_none_or(|v| v == "true"), Relaxed);
+}
+
+/// Read when first asked for: the device's settings open after `init`.
+fn switch() -> &'static AtomicBool {
+    ON.get_or_init(|| AtomicBool::new(device::get(ON_KEY).is_none_or(|v| v == "true")))
 }
 
 /// A pack is there to show.
@@ -62,11 +73,11 @@ pub fn available() -> bool {
 /// Reduce Motion chosen by hand hides it; the system's own wish doesn't, as a pet is only ever
 /// here because someone put it here.
 pub fn on() -> bool {
-    available() && ON.load(Relaxed) && crate::motion::choice_value() != "on"
+    available() && switch().load(Relaxed) && crate::motion::choice_value() != "on"
 }
 
 pub fn set_on(on: bool) {
-    ON.store(on, Relaxed);
+    switch().store(on, Relaxed);
 }
 
 fn packs() -> Vec<(String, PathBuf)> {
@@ -79,6 +90,7 @@ pub enum Act {
     Tame,
     Size(u32),
     Sound(Loudness),
+    Light(Light),
     Mood(Temper),
     Through,
     Pack(String),
@@ -94,10 +106,32 @@ pub enum Loudness {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Light {
+    Bright,
+    #[default]
+    Normal,
+    Faint,
+    Off,
+}
+
+impl Light {
+    /// How strong its beams and its lamps are, in steps of [`OPAQUE`].
+    fn steps(self) -> (u8, u8) {
+        match self {
+            Light::Bright => (OPAQUE, OPAQUE),
+            Light::Normal => (4, 5),
+            Light::Faint => (2, 3),
+            Light::Off => (0, 0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub size: u32,
     pub sound: Loudness,
+    pub light: Light,
     pub temper: Temper,
     /// Clicks go to what is under it; the right button still opens its menu.
     pub through: bool,
@@ -111,6 +145,12 @@ impl Options {
                 Some("no-hum") => Loudness::NoHum,
                 Some("off") => Loudness::Off,
                 _ => Loudness::All,
+            },
+            light: match device::get(LIGHT_KEY).as_deref() {
+                Some("bright") => Light::Bright,
+                Some("faint") => Light::Faint,
+                Some("off") => Light::Off,
+                _ => Light::Normal,
             },
             temper: match device::get(TEMPER_KEY).as_deref() {
                 Some("calm") => Temper::Calm,
@@ -127,6 +167,12 @@ impl Options {
             Loudness::All => "all",
             Loudness::NoHum => "no-hum",
             Loudness::Off => "off",
+        });
+        device::set(LIGHT_KEY, match self.light {
+            Light::Bright => "bright",
+            Light::Normal => "normal",
+            Light::Faint => "faint",
+            Light::Off => "off",
         });
         device::set(TEMPER_KEY, match self.temper {
             Temper::Calm => "calm",
@@ -189,13 +235,25 @@ struct View {
     bob: f32,
     aim: (f32, f32),
     health_for: f32,
+    /// How far the searchlight has come up.
+    lit: f32,
 }
 
 /// One thing to paint, ready worked out: painting only places it.
 enum Draw {
     Picture(Bounds<Pixels>, Arc<RenderImage>),
     Bar(Bounds<Pixels>, Hsla),
+    Beam(Beam, Arc<RenderImage>),
     Shape(Vec<Point<Pixels>>, Hsla),
+}
+
+/// Where a beam starts, which way it points (radians), and how long and wide it is.
+#[derive(Clone, Copy)]
+struct Beam {
+    from: (f32, f32),
+    toward: f32,
+    long: f32,
+    wide: f32,
 }
 
 struct Loaded {
@@ -268,6 +326,7 @@ impl Pet {
 
     fn show(&mut self, mut pack: Pack, cx: &mut Context<Self>) {
         let sounds = pack.clips.take().map(Sounds::new);
+        // device-clock: only seeds its wandering, never compared with a time.
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         // Its room comes with the first draw.
         let sim = Sim::new((1200., 760.), pack.size / 2., !pack.muzzle.is_empty(), self.options.temper, seed);
@@ -302,6 +361,14 @@ impl Pet {
         self.loaded.as_ref().map(|l| l.pack.name.as_str())
     }
 
+    /// Whether its pack gives it any light to turn down.
+    pub fn has_light(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| {
+            let s = &l.pack.strips;
+            !s.light.is_empty() || !s.lamps.is_empty() || s.searchlight.is_some()
+        })
+    }
+
     pub fn act(&mut self, act: Act, cx: &mut Context<Self>) {
         match act {
             Act::Tame => {
@@ -311,6 +378,7 @@ impl Pet {
             }
             Act::Size(v) => self.options.size = v,
             Act::Sound(v) => self.options.sound = v,
+            Act::Light(v) => self.options.light = v,
             Act::Mood(v) => {
                 self.options.temper = v;
                 if let Some(l) = &mut self.loaded {
@@ -380,6 +448,8 @@ impl Pet {
         v.phase = (v.phase + dt * l.pack.spin) % l.pack.phases as f32;
         v.bob = (self.clock * 2.4).sin() * 5.;
         v.health_for = (v.health_for - dt).max(0.);
+        let full = if s.mode == Mode::Fire { 0.6 } else { 1. };
+        v.lit = if s.attacking() { (v.lit + dt / LIT_SECS).min(full) } else { 0. };
     }
 
     /// A place on the pack's pictures, in the window.
@@ -587,7 +657,13 @@ impl Pet {
             self.drawn_side = device;
         }
         let look = if s.tamed > 0. { 2 } else { s.attacking() as usize };
-        let body = pack.body(look, v.heading.round() as usize, v.phase as usize);
+        let heading = v.heading.round() as usize;
+        let body = pack.body(look, heading, v.phase as usize);
+        let light = pack.strips.light.get(heading).copied();
+        let lamps = pack.strips.lamps.get(heading).copied();
+        let searchlight = pack.strips.searchlight;
+        let light_side = side * pack.light_wide;
+        let (beams, glow) = self.options.light.steps();
         let art = &mut pack.art;
         // `side` is the size it is made at, `shown` the one it is drawn at.
         let mut picture = |id: u16, (x, y): (f32, f32), side: f32, shown: f32, turn: i16, fade: u8| {
@@ -598,23 +674,23 @@ impl Pet {
         for h in &self.holes {
             out.extend(picture(h.art, (h.x, h.y), h.side, h.side, h.turn, faded((HOLE_SECS - h.age) / 3.)));
         }
-        let (r, g, b) = if s.tamed > 0. { (120, 255, 150) } else { (255, 70, 50) };
-        if s.attacking() {
-            let long = (v.aim.0 - eye.0).hypot(v.aim.1 - eye.1) + 40.;
-            let toward = (v.aim.1 - eye.1).atan2(v.aim.0 - eye.0);
-            // Three beams in one another, so its edges are soft.
-            for (wide, alpha) in [(0.10, 0.05), (0.07, 0.06), (0.04, 0.07)] {
-                let mut pts = vec![spot(eye)];
-                pts.extend((0..=8).map(|i| {
-                    let a = toward - wide + wide * 2. * i as f32 / 8.;
-                    spot((eye.0 + long * a.cos(), eye.1 + long * a.sin()))
-                }));
-                out.push(Draw::Shape(pts, ca(r, g, b, alpha)));
-            }
-        }
         let place = (s.x, s.y + v.bob);
         if s.mode != Mode::Down {
-            out.extend(picture(body, place, side, side, tilt_degrees(v.tilt), OPAQUE));
+            let turn = tilt_degrees(v.tilt);
+            // Light has no detail to lose, so it is made at half the size it is drawn at.
+            let made = (light_side / 2.).min(pack::MAX_SIDE as f32 / scale);
+            out.extend(light.and_then(|id| picture(id, place, made, light_side, turn, beams)));
+            if s.attacking() && beams > 0 {
+                let image = searchlight.and_then(|id| picture(id, eye, BEAM_FLAT / scale, BEAM_FLAT, 0, faded(v.lit)));
+                let long = (v.aim.0 - eye.0).hypot(v.aim.1 - eye.1);
+                if let Some(Draw::Picture(_, image)) = image {
+                    let toward = (v.aim.1 - eye.1).atan2(v.aim.0 - eye.0);
+                    let beam = Beam { from: eye, toward, long: (long * 1.15).max(1.), wide: (long * 0.28).max(40.) };
+                    out.push(Draw::Beam(beam, image));
+                }
+            }
+            out.extend(picture(body, place, side, side, turn, OPAQUE));
+            out.extend(lamps.and_then(|id| picture(id, place, side, side, turn, glow)));
         }
         for f in &self.fx {
             let gone = f.age / f.life;
@@ -656,7 +732,7 @@ impl Pet {
             let wide = side * 0.45;
             let from = spot((s.x - wide / 2., s.y - half));
             out.push(Draw::Bar(Bounds::new(from, size(px(wide), px(4.))), ca(255, 255, 255, 0.15)));
-            out.push(Draw::Bar(Bounds::new(from, size(px(wide * s.tamed / TAMED_SECS), px(4.))), ca(r, g, b, 1.)));
+            out.push(Draw::Bar(Bounds::new(from, size(px(wide * s.tamed / TAMED_SECS), px(4.))), ca(120, 255, 150, 1.)));
         }
         if let Some(p) = &self.press
             && !p.spent
@@ -736,6 +812,21 @@ fn square(x: f32, y: f32, side: f32) -> Bounds<Pixels> {
     Bounds::new(spot((x - side / 2., y - side / 2.)), size(px(side), px(side)))
 }
 
+/// Lays a picture at `flat` out as `beam`: its bottom edge's middle where the beam starts, its top
+/// where it ends.
+fn laid_out(flat: Bounds<Pixels>, beam: Beam, scale: f32) -> gpui::Projection {
+    let (w, h) = (f32::from(flat.size.width), f32::from(flat.size.height));
+    let (x, y) = (f32::from(flat.origin.x) + w / 2., f32::from(flat.origin.y) + h);
+    let (sin, cos) = beam.toward.sin_cos();
+    // What a step right, then a step down, on the picture comes to in the window.
+    let (right, down) = ((-sin * beam.wide / w, cos * beam.wide / w), (-cos * beam.long / h, -sin * beam.long / h));
+    let row = |right: f32, down: f32, from: f32| [right, down, (from - right * x - down * y) * scale];
+    gpui::Projection::new(
+        [row(right.0, down.0, beam.from.0), row(right.1, down.1, beam.from.1), [0., 0., 1.]],
+        [0.; 6],
+    )
+}
+
 /// A line `half` pixels either side of its middle.
 fn line(a: (f32, f32), b: (f32, f32), half: f32) -> Vec<Point<Pixels>> {
     let d = (b.0 - a.0).hypot(b.1 - a.1).max(0.01);
@@ -776,6 +867,18 @@ impl Render for Pet {
                             window.paint_image(at, at, Default::default(), image, 0, false).ok();
                         }
                         Draw::Bar(at, color) => window.paint_quad(fill(at + room.origin, color)),
+                        Draw::Beam(beam, image) => {
+                            let flat = Bounds::new(room.origin, size(px(BEAM_FLAT), px(BEAM_FLAT)));
+                            let from = (beam.from.0 + f32::from(room.origin.x), beam.from.1 + f32::from(room.origin.y));
+                            window.set_projection(BEAM_SLOT, laid_out(flat, Beam { from, ..beam }, window.scale_factor()));
+                            // A layer over all of it: what is drawn above what goes by where a
+                            // picture lies flat.
+                            window.paint_layer(room, |window| {
+                                window.with_projection(BEAM_SLOT, |window| {
+                                    window.paint_image(flat, flat, Default::default(), image, 0, false).ok();
+                                });
+                            });
+                        }
                         Draw::Shape(pts, color) => {
                             let pts: Vec<_> = pts.into_iter().map(|p| p + room.origin).collect();
                             let mut b = PathBuilder::fill();
@@ -835,6 +938,18 @@ mod tests {
         assert!((f32::from(a.x) - f32::from(b.x)).abs() < 0.01 && (f32::from(a.y) - f32::from(b.y)).abs() < 0.01);
         let half = ring((0., 0.), 10., 2., 0.5);
         assert!((f32::from(half[half.len() / 2 - 1].y) - 10.).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_beam_runs_from_the_eye_to_past_its_target() {
+        let flat = Bounds::new(spot((10., 20.)), size(px(128.), px(128.)));
+        let down = Beam { from: (300., 200.), toward: std::f32::consts::FRAC_PI_2, long: 400., wide: 100. };
+        let p = laid_out(flat, down, 2.);
+        // On device pixels, as the shader reads it.
+        let at = |x: f32, y: f32| [0usize, 1].map(|i| (p.rows[i][0] * x * 2. + p.rows[i][1] * y * 2. + p.rows[i][2]).round());
+        assert_eq!(at(74., 148.), [600., 400.]);
+        assert_eq!(at(74., 20.), [600., 1200.]);
+        assert_eq!((at(10., 20.), at(138., 20.)), ([700., 1200.], [500., 1200.]));
     }
 
     #[test]

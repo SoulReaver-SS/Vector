@@ -231,7 +231,7 @@ const fn t(
 }
 
 /// `Display.svelte`'s rows in widescreen.
-pub const DISPLAY: [Toggle; 9] = [
+pub const DISPLAY: [Toggle; 8] = [
     t("ws_nav", t::settings_toggle_ws_nav, "startMenu", Home::Device("start", "navbar", true), "navigation"),
     t("display_image_types", t::settings_toggle_display_image_types, "imageTypes", Home::Sql(false), "chat"),
     t("chat_bg_enabled", t::settings_toggle_chat_bg_enabled, "chatBg", Home::Sql(true), "chat"),
@@ -240,7 +240,6 @@ pub const DISPLAY: [Toggle; 9] = [
     t("autocorrect", t::settings_toggle_autocorrect, "autocorrect", Home::Sql(true), "composer"),
     t("send_on_enter", t::settings_toggle_send_on_enter, "sendOnEnter", Home::Device("true", "false", true), "composer"),
     t("floating_player", t::settings_toggle_floating_player, "floatingPlayer", Home::Sql(true), "media"),
-    t(crate::pet::ON_KEY, t::settings_toggle_pet, "pet", Home::Device("true", "false", true), "pet"),
 ];
 
 /// Accessibility's Autoplay rows.
@@ -334,6 +333,9 @@ pub const STORAGE: [Toggle; 3] = [
     t("keep_unencrypted", t::settings_toggle_keep_unencrypted, "keepUnencrypted", Home::Sql(false), ""),
 ];
 
+/// A pet flies about over the window, when there is one (`pet/`).
+pub const PET: Toggle = t(crate::pet::ON_KEY, t::settings_toggle_pet, "pet", Home::Device("true", "false", true), "pet");
+
 /// Android: Vector's public folders show in the gallery (no `.nomedia` marker).
 pub const GALLERY: Toggle = t("gallery_shown", t::settings_toggle_gallery, "gallery", Home::Native, "");
 
@@ -354,6 +356,7 @@ pub fn toggles() -> impl Iterator<Item = &'static Toggle> {
     DISPLAY
         .iter()
         .chain(PRIVACY.iter())
+        .chain(std::iter::once(&PET))
         .chain(PRESENCE.iter())
         .chain(std::iter::once(&PLAYERS))
         .chain(NOTIFY.iter())
@@ -387,8 +390,8 @@ pub fn help(key: &str) -> Option<(SharedString, String)> {
         "emoticons" => (t::settings_help_emoticons(), t::settings_help_emoticons_text()),
         "autocorrect" => (t::settings_help_autocorrect(), t::settings_help_autocorrect_text()),
         "sendOnEnter" => (t::settings_help_send_on_enter(), t::settings_help_send_on_enter_text()),
-        "floatingPlayer" => (t::settings_help_floating_player(), t::settings_help_floating_player_text()),
         "pet" => (t::settings_help_pet(), t::settings_help_pet_text()),
+        "floatingPlayer" => (t::settings_help_floating_player(), t::settings_help_floating_player_text()),
         "autoplayGifs" => (t::settings_help_autoplay_gifs(), t::settings_help_autoplay_gifs_text()),
         "autoplayEmoji" => (t::settings_help_autoplay_emoji(), t::settings_help_autoplay_emoji_text()),
         "relays" => (t::settings_help_relays(), t::settings_help_relays_text()),
@@ -1000,7 +1003,6 @@ fn group_name(id: &str) -> SharedString {
         "chat" => t::settings_group_chat(),
         "composer" => t::settings_group_composer(),
         "media" => t::settings_group_media(),
-        "pet" => t::settings_group_pet(),
         "chat-list" => t::settings_group_chat_list(),
         "tray" => t::settings_group_tray(),
         "startup" => t::settings_group_startup(),
@@ -1680,12 +1682,15 @@ fn display_block(s: &Settings, on: &OnAct) -> AnyElement {
     } else {
         DISPLAY.iter().collect()
     };
-    for t in rows.into_iter().filter(|t| t.key != crate::pet::ON_KEY || crate::pet::available()) {
+    for t in rows {
         if t.group != last {
             col = col.child(group_label(&group_name(t.group), false));
             last = t.group;
         }
         col = col.child(row(s, t.key, on, true));
+    }
+    if crate::pet::available() {
+        col = col.child(group_label(&t::settings_group_pet(), false)).child(row(s, PET.key, on, true));
     }
     col = col.child(text_size_block(s, on));
     if crate::tray::SUPPORTED {

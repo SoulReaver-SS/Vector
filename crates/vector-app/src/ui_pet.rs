@@ -5,7 +5,7 @@ use gpui::{AnyElement, AnyView, Context, Pixels, Point, StyleRefinement, Window,
 
 use super::{MenuAct, Screen, VectorApp};
 use crate::kit::{MenuItem, MenuKind};
-use crate::pet::{self, Act, Loudness, Pet, SIZES, Temper};
+use crate::pet::{self, Act, Light, Loudness, Pet, SIZES, Temper};
 use crate::t;
 
 /// Over the chats and settings, under dialogs, menus and viewers.
@@ -50,6 +50,12 @@ impl VectorApp {
             (t::pet_sound_no_hum(), Loudness::NoHum),
             (t::pet_sound_off(), Loudness::Off),
         ];
+        let lights = [
+            (t::pet_light_bright(), Light::Bright),
+            (t::pet_light_normal(), Light::Normal),
+            (t::pet_light_faint(), Light::Faint),
+            (t::pet_light_off(), Light::Off),
+        ];
         let moods = [
             (t::pet_mood_calm(), Temper::Calm),
             (t::pet_mood_normal(), Temper::Normal),
@@ -62,6 +68,9 @@ impl VectorApp {
         rows.push(pick(t::pet_tame(), false, Act::Tame));
         rows.push(sub(t::pet_size(), sizes));
         rows.push(sub(t::pet_sound(), sounds.into_iter().map(|(l, v)| pick(l, o.sound == v, Act::Sound(v))).collect()));
+        if pet.has_light() {
+            rows.push(sub(t::pet_light(), lights.into_iter().map(|(l, v)| pick(l, o.light == v, Act::Light(v))).collect()));
+        }
         rows.push(sub(t::pet_mood(), moods.into_iter().map(|(l, v)| pick(l, o.temper == v, Act::Mood(v))).collect()));
         rows.push(pick(t::pet_through(), o.through, Act::Through));
         let packs = pet.choices();

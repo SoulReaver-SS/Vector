@@ -8,6 +8,12 @@ pet-sound-all = Everything
 # The hum is the steady sound it makes while it flies.
 pet-sound-no-hum = Without the Hum
 pet-sound-off = Off
+# How strong the light from its lamps is.
+pet-light = Lights
+pet-light-bright = Bright
+pet-light-normal = Normal
+pet-light-faint = Faint
+pet-light-off = Off
 # How often it picks a fight with your pointer.
 pet-mood = Mood
 # Only fights back.
