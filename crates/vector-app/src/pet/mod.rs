@@ -1,55 +1,54 @@
 //! A pet: a character from a pack in the data directory's `pets/` that flies about over Vector's
-//! window. It looks at new messages, picks fights with the pointer, and can be hit (a click) or
-//! won over (a long press). Off unless a pack is there; its options are this device's own.
+//! window. It looks at new messages, picks fights, and can be shot, thrown, or won over in a
+//! small game. Off unless a pack is there; its options are this device's own.
 
+mod demo;
+mod edge;
+mod fx;
+mod game;
+mod gauge;
+mod options;
 mod pack;
+mod paint;
 mod sim;
 mod sound;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, DispatchPhase, HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, RenderImage, Task, WeakEntity, Window, canvas, div, fill, point, px, size,
+    Bounds, Context, DispatchPhase, FocusHandle, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Task, WeakEntity, Window, canvas, div, px, size,
 };
 use web_time::Instant;
 
 use crate::backend::device;
-use crate::theme::ca;
 use crate::ui::VectorApp;
-use pack::{OPAQUE, Pack, Strip};
-pub use sim::Temper;
-use sim::{Event, Mode, Sim, TAMED_SECS};
-use sound::{Cue, Sounds};
+pub use edge::{BOTTOM, LEFT, RIGHT, TOP};
+use fx::{Ends, Stage};
+pub use options::{Options, SIZES};
+use pack::{Body, PLAIN, Pack, Skin};
+use paint::{Beam, Brush, Draw, spot, steps, toward};
+pub use sim::{Prey, Temper};
+use sim::{At, Event, Rng, Sim, apart};
+use sound::{Cue, Group, Sounds};
 
 pub const ON_KEY: &str = "pet";
 const PACK_KEY: &str = "pet_pack";
-const SIZE_KEY: &str = "pet_size";
-const SOUND_KEY: &str = "pet_sound";
-const TEMPER_KEY: &str = "pet_temper";
-const THROUGH_KEY: &str = "pet_through";
-const LIGHT_KEY: &str = "pet_light";
-/// Sizes offered, in percent of the pack's own.
-pub const SIZES: [u32; 5] = [50, 75, 100, 125, 150];
-
-const HOLD_SECS: f32 = 0.65;
-const HOLE_SECS: f32 = 25.;
-const SHOT_EVERY: f32 = 0.095;
-/// A pointer left alone this long is no longer worth a visit.
-const POINTER_SECS: f32 = 90.;
-/// The searchlight comes up over this long.
-const LIT_SECS: f32 = 0.4;
+/// A press that moves this far picks it up.
+const DRAG: f32 = 8.;
 /// The projection slot the searchlight is laid out through; the badge card has the first six.
 const BEAM_SLOT: u8 = gpui::PROJECTION_SLOTS as u8;
-/// The searchlight's side before it is laid out, which has to fit in the window.
-const BEAM_FLAT: f32 = 128.;
 /// The gap between draws while nobody is at the window.
 const IDLE_FRAME: Duration = Duration::from_millis(50);
+/// By [`Options::lamps`]: how much of a beam shows, how wide it is, and how much of the lamp.
+const LAMPS: [(f32, f32, f32); 4] = [(0., 0., 0.), (0.15, 95., 0.55), (0.3, 125., 0.9), (0.52, 165., 1.)];
+/// By [`Options::reach`].
+const REACH: [f32; 3] = [180., 330., 580.];
+const GAUGE: [f32; 3] = [0.8, 1., 1.3];
 
 static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 static ON: OnceLock<AtomicBool> = OnceLock::new();
@@ -87,178 +86,56 @@ fn packs() -> Vec<(String, PathBuf)> {
 /// What its menu can do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
-    Tame,
-    Size(u32),
-    Sound(Loudness),
-    Light(Light),
-    Mood(Temper),
-    Through,
+    /// Start the demo, or end it.
+    Demo,
+    /// Win it over at once, or let it go.
+    Side,
+    Attack(Prey),
+    /// Become this body, or any other.
+    Change(Option<usize>),
+    Destroy,
+    Set(Box<Options>),
     Pack(String),
     Hide,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Loudness {
-    #[default]
-    All,
-    /// Everything but the steady hum.
-    NoHum,
-    Off,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Light {
-    Bright,
-    #[default]
-    Normal,
-    Faint,
-    Off,
-}
-
-impl Light {
-    /// How strong its beams and its lamps are, in steps of [`OPAQUE`].
-    fn steps(self) -> (u8, u8) {
-        match self {
-            Light::Bright => (OPAQUE, OPAQUE),
-            Light::Normal => (4, 5),
-            Light::Faint => (2, 3),
-            Light::Off => (0, 0),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Options {
-    pub size: u32,
-    pub sound: Loudness,
-    pub light: Light,
-    pub temper: Temper,
-    /// Clicks go to what is under it; the right button still opens its menu.
-    pub through: bool,
-}
-
-impl Options {
-    fn stored() -> Self {
-        Self {
-            size: device::get(SIZE_KEY).and_then(|v| v.parse().ok()).filter(|v| SIZES.contains(v)).unwrap_or(100),
-            sound: match device::get(SOUND_KEY).as_deref() {
-                Some("no-hum") => Loudness::NoHum,
-                Some("off") => Loudness::Off,
-                _ => Loudness::All,
-            },
-            light: match device::get(LIGHT_KEY).as_deref() {
-                Some("bright") => Light::Bright,
-                Some("faint") => Light::Faint,
-                Some("off") => Light::Off,
-                _ => Light::Normal,
-            },
-            temper: match device::get(TEMPER_KEY).as_deref() {
-                Some("calm") => Temper::Calm,
-                Some("fierce") => Temper::Fierce,
-                _ => Temper::Normal,
-            },
-            through: device::get(THROUGH_KEY).as_deref() == Some("true"),
-        }
-    }
-
-    fn store(&self) {
-        device::set(SIZE_KEY, self.size.to_string());
-        device::set(SOUND_KEY, match self.sound {
-            Loudness::All => "all",
-            Loudness::NoHum => "no-hum",
-            Loudness::Off => "off",
-        });
-        device::set(LIGHT_KEY, match self.light {
-            Light::Bright => "bright",
-            Light::Normal => "normal",
-            Light::Faint => "faint",
-            Light::Off => "off",
-        });
-        device::set(TEMPER_KEY, match self.temper {
-            Temper::Calm => "calm",
-            Temper::Normal => "normal",
-            Temper::Fierce => "fierce",
-        });
-        device::set(THROUGH_KEY, self.through.to_string());
-    }
-}
-
-enum Kind {
-    /// One picture, fading out; `grow`ing as it goes.
-    Still { art: u16, turn: i16, grow: bool },
-    /// A strip played once.
-    Played(Strip),
-    Piece { turns: Strip, at: f32, spin: f32 },
-    Tracer { to: (f32, f32) },
-    Ring,
-}
-
-struct Fx {
-    kind: Kind,
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    side: f32,
-    age: f32,
-    life: f32,
-}
-
-struct Hole {
-    art: u16,
-    x: f32,
-    y: f32,
-    side: f32,
-    turn: i16,
-    age: f32,
-}
-
-struct Burst {
-    left: f32,
-    shot_in: f32,
-    jingle_in: f32,
+/// What its menu has to know of it.
+pub struct State {
+    pub name: String,
+    pub demo: bool,
+    pub ours: bool,
+    /// It needs no winning over, or can't be won over now.
+    pub settled: bool,
+    pub up: bool,
+    /// Whether the pointer and a spot are there for it to attack.
+    pub can_attack: (bool, bool),
+    /// Each body: its key, its name, and whether it is the one shown.
+    pub bodies: Vec<(String, String, bool)>,
+    /// One of them takes no harm unless it is made to.
+    pub tough: bool,
+    /// It has lamps to shine with.
+    pub lights: bool,
 }
 
 struct Press {
-    x: f32,
-    y: f32,
-    held: f32,
-    spent: bool,
+    from: At,
+    held: bool,
 }
 
-/// The sim's state eased for drawing.
-#[derive(Default)]
-struct View {
-    heading: f32,
-    tilt: f32,
-    phase: f32,
-    bob: f32,
-    aim: (f32, f32),
-    health_for: f32,
-    /// How far the searchlight has come up.
-    lit: f32,
-}
-
-/// One thing to paint, ready worked out: painting only places it.
-enum Draw {
-    Picture(Bounds<Pixels>, Arc<RenderImage>),
-    Bar(Bounds<Pixels>, Hsla),
-    Beam(Beam, Arc<RenderImage>),
-    Shape(Vec<Point<Pixels>>, Hsla),
-}
-
-/// Where a beam starts, which way it points (radians), and how long and wide it is.
-#[derive(Clone, Copy)]
-struct Beam {
-    from: (f32, f32),
-    toward: f32,
-    long: f32,
-    wide: f32,
+/// What its muzzle shows for a moment after a shot.
+struct Flash {
+    left: f32,
+    star: Option<u16>,
+    turn: i16,
 }
 
 struct Loaded {
     pack: Pack,
+    skin: Option<Skin>,
+    /// The body it is about to change to.
+    next: Option<Skin>,
     sim: Sim,
+    stage: Stage,
     sounds: Option<Sounds>,
 }
 
@@ -268,41 +145,53 @@ pub struct Pet {
     pub options: Options,
     /// Someone is on a call: it keeps quiet.
     pub hush: bool,
-    view: View,
-    fx: Vec<Fx>,
-    holes: Vec<Hole>,
-    burst: Option<Burst>,
+    rng: Rng,
+    /// Where it is in the loop of its movement.
+    phase: f32,
+    flash: Option<Flash>,
+    shake: f32,
+    puff_in: f32,
     press: Option<Press>,
-    pointer: Option<(f32, f32)>,
-    pointer_still: f32,
+    /// Where the game's gauge is, while one is on.
+    gauge: Option<At>,
+    focus: FocusHandle,
+    /// What had the keyboard before the game took it.
+    before: Option<FocusHandle>,
     drawn_side: u16,
     /// The hum's level as last asked for; 0 when it is silent.
     hum: f32,
+    /// The loops that would be heard now, for when it is quiet no longer.
+    loops: Vec<Cue>,
     quiet: bool,
     last: Instant,
-    clock: f32,
+    fetching: Option<Task<()>>,
     wake: Option<Task<()>>,
 }
 
 impl Pet {
     pub fn new(app: WeakEntity<VectorApp>, cx: &mut Context<Self>) -> Self {
+        // device-clock: only seeds its wandering, never compared with a time.
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let mut pet = Self {
             app,
             loaded: None,
             options: Options::stored(),
             hush: false,
-            view: View::default(),
-            fx: vec![],
-            holes: vec![],
-            burst: None,
+            rng: Rng::new(seed),
+            phase: 0.,
+            flash: None,
+            shake: 0.,
+            puff_in: 0.,
             press: None,
-            pointer: None,
-            pointer_still: 0.,
+            gauge: None,
+            focus: cx.focus_handle(),
+            before: None,
             drawn_side: 0,
             hum: 0.,
+            loops: vec![],
             quiet: false,
             last: Instant::now(),
-            clock: 0.,
+            fetching: None,
             wake: None,
         };
         pet.load(cx);
@@ -326,24 +215,61 @@ impl Pet {
 
     fn show(&mut self, mut pack: Pack, cx: &mut Context<Self>) {
         let sounds = pack.clips.take().map(Sounds::new);
-        // device-clock: only seeds its wandering, never compared with a time.
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let traits = pack.bodies.iter().map(|b| b.traits).collect();
+        let rota = rota(&pack.bodies, &self.options);
+        let seed = self.rng.between(1., 1e9) as u64;
         // Its room comes with the first draw.
-        let sim = Sim::new((1200., 760.), pack.size / 2., !pack.muzzle.is_empty(), self.options.temper, seed);
-        self.view = View { heading: (pack.headings - 1) as f32 / 2., aim: sim.aim, ..Default::default() };
-        self.fx.clear();
-        self.holes.clear();
-        (self.burst, self.press, self.hum, self.drawn_side) = (None, None, 0., 0);
+        let sim = Sim::new((1200., 760.), pack.size, traits, rota, self.options.habits, seed);
+        let stage = Stage::new(pack.strips.clone(), seed);
+        (self.flash, self.press, self.gauge, self.fetching) = (None, None, None, None);
+        (self.hum, self.drawn_side, self.phase) = (0., 0, 0.);
+        self.loops.clear();
         self.last = Instant::now();
-        self.loaded = Some(Loaded { pack, sim, sounds });
+        self.loaded = Some(Loaded { pack, skin: None, next: None, sim, stage, sounds });
         cx.notify();
+    }
+
+    /// Reads a body's pictures, unless they are at hand.
+    fn fetch(&mut self, body: usize, cx: &mut Context<Self>) {
+        let Some(l) = &mut self.loaded else { return };
+        if l.skin.iter().chain(&l.next).any(|s| s.body == body) {
+            return l.sim.fetched(body, true);
+        }
+        let Some(order) = l.pack.order(body) else { return l.sim.fetched(body, false) };
+        self.fetching = Some(cx.spawn(async move |this, cx| {
+            let skin = cx.background_executor().spawn(async move { pack::skin(body, &order) }).await;
+            this.update(cx, |pet, cx| {
+                let Some(l) = &mut pet.loaded else { return };
+                l.sim.fetched(body, skin.is_ok());
+                match skin {
+                    Ok(skin) => l.next = Some(skin),
+                    Err(e) => log::warn!("pet body {body}: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn wear(&mut self, body: usize, seen: bool) {
+        let middle = self.middle();
+        let Some(l) = &mut self.loaded else { return };
+        if l.next.as_ref().is_some_and(|n| n.body == body) {
+            l.skin = l.next.take();
+        }
+        if let Some(s) = &mut l.sounds {
+            s.body = body;
+        }
+        if seen {
+            l.stage.changed(middle);
+        }
     }
 
     /// Something new at this part of the window: it goes to look.
     pub fn glance(&mut self, x: f32, y: f32, window: &Window) {
         let room = window.viewport_size();
         if let Some(l) = &mut self.loaded {
-            l.sim.glance(f32::from(room.width) * x, f32::from(room.height) * y);
+            l.sim.glance((f32::from(room.width) * x, f32::from(room.height) * y));
         }
     }
 
@@ -357,119 +283,176 @@ impl Pet {
         packs.into_iter().map(|(n, _)| (n.clone(), n == chosen)).collect()
     }
 
-    pub fn name(&self) -> Option<&str> {
-        self.loaded.as_ref().map(|l| l.pack.name.as_str())
-    }
-
-    /// Whether its pack gives it any light to turn down.
-    pub fn has_light(&self) -> bool {
-        self.loaded.as_ref().is_some_and(|l| {
-            let s = &l.pack.strips;
-            !s.light.is_empty() || !s.lamps.is_empty() || s.searchlight.is_some()
+    pub fn state(&self) -> Option<State> {
+        let l = self.loaded.as_ref()?;
+        let bodies = &l.pack.bodies;
+        Some(State {
+            name: bodies.get(l.sim.body)?.name.clone(),
+            demo: l.sim.in_demo(),
+            ours: l.sim.ours,
+            settled: l.sim.traits().ally || l.sim.game.is_some() || !l.sim.up(),
+            up: l.sim.up(),
+            can_attack: l.sim.can_attack(),
+            bodies: bodies.iter().enumerate().map(|(i, b)| (b.key.clone(), b.name.clone(), i == l.sim.body)).collect(),
+            tough: bodies.iter().any(|b| b.traits.tough),
+            lights: l.pack.strips.beam.is_some() || l.pack.strips.flare.is_some(),
         })
     }
 
     pub fn act(&mut self, act: Act, cx: &mut Context<Self>) {
         match act {
-            Act::Tame => {
-                if let Some(l) = &mut self.loaded {
-                    l.sim.tame();
-                }
+            Act::Set(options) => {
+                self.options = *options;
+                self.options.store();
+                self.heed();
             }
-            Act::Size(v) => self.options.size = v,
-            Act::Sound(v) => self.options.sound = v,
-            Act::Light(v) => self.options.light = v,
-            Act::Mood(v) => {
-                self.options.temper = v;
-                if let Some(l) = &mut self.loaded {
-                    l.sim.temper = v;
-                }
-            }
-            Act::Through => self.options.through = !self.options.through,
             Act::Pack(name) => {
                 device::set(PACK_KEY, name);
                 self.load(cx);
             }
-            Act::Hide => return,
+            Act::Hide => {}
+            act => {
+                let Some(l) = &mut self.loaded else { return };
+                match act {
+                    Act::Demo if l.sim.in_demo() => l.sim.stop_demo(),
+                    Act::Demo => l.sim.start_demo(),
+                    Act::Side => l.sim.change_sides(),
+                    Act::Attack(prey) => l.sim.attack(prey),
+                    Act::Destroy => l.sim.destroy(),
+                    Act::Change(to) => {
+                        l.sim.change(to);
+                        // One told to stay as it is stays as it is now told to be.
+                        if let (Some(b), true) = (to.and_then(|i| l.pack.bodies.get(i)), self.options.only.is_some()) {
+                            self.options.only = Some(b.key.clone());
+                            self.options.store();
+                            self.heed();
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
-        self.options.store();
         cx.notify();
+    }
+
+    /// Lives by its options from now on.
+    fn heed(&mut self) {
+        let o = &self.options;
+        if let Some(l) = &mut self.loaded {
+            let rota = rota(&l.pack.bodies, o);
+            if l.sim.habits != o.habits || l.sim.rota != rota {
+                (l.sim.habits, l.sim.rota) = (o.habits, rota);
+                l.sim.rewind();
+            }
+        }
+        for cue in self.loops.clone() {
+            self.start(cue);
+        }
     }
 
     fn side(&self) -> f32 {
         self.loaded.as_ref().map_or(0., |l| l.pack.size * self.options.size as f32 / 100.)
     }
 
+    /// Its middle as it is drawn.
+    fn middle(&self) -> At {
+        self.loaded.as_ref().map_or((0., 0.), |l| (l.sim.at.0, l.sim.at.1 + l.sim.bob()))
+    }
+
     /// Runs the time since the last draw.
-    fn advance(&mut self, window: &Window) {
+    fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dt = self.last.elapsed().as_secs_f32().min(0.1);
         self.last = Instant::now();
-        self.clock += dt;
         let side = self.side();
         let room = window.viewport_size();
         let room = (f32::from(room.width), f32::from(room.height));
         let mouse = window.mouse_position();
         let mouse = window.is_window_hovered().then(|| (f32::from(mouse.x), f32::from(mouse.y)));
-        self.pointer_still = if mouse == self.pointer { self.pointer_still + dt } else { 0. };
-        self.pointer = mouse;
-        let about = mouse.filter(|_| self.pointer_still < POINTER_SECS);
         let Some(l) = &mut self.loaded else { return };
-        l.sim.resize(room, side / 2.);
-        if let Some(p) = &mut self.press
-            && !p.spent
-        {
-            p.held += dt;
-            if p.held >= HOLD_SECS {
-                p.spent = true;
-                l.sim.tame();
-            }
+        l.sim.resize(room, side);
+        l.sim.scans = self.options.searchlight || l.sim.in_demo();
+        for e in l.sim.tick(dt, mouse) {
+            self.on_event(e, mouse, cx);
         }
-        let events = l.sim.tick(dt, about);
-        self.ease(dt);
-        for e in events {
-            self.on_event(e);
-        }
-        self.shoot(dt);
-        self.age(dt, room);
+        self.keep_gauge(room, window, cx);
+        self.age(dt, room.1);
     }
 
-    fn ease(&mut self, dt: f32) {
-        let Some(l) = &self.loaded else { return };
-        let (s, v) = (&l.sim, &mut self.view);
-        let k = (dt * 7.).min(1.);
-        v.aim.0 += (s.aim.0 - v.aim.0) * k;
-        v.aim.1 += (s.aim.1 - v.aim.1) * k;
-        // It turns through the front view toward where it goes, or what it aims at.
-        let toward = if s.aiming() { v.aim.0 - s.x } else { s.vx * 0.9 };
-        let half = (l.pack.headings - 1) as f32 / 2.;
-        let want = half + half * (toward / 150.).clamp(-1., 1.);
-        v.heading += (want - v.heading) * (dt * 5.).min(1.);
-        v.tilt += ((s.vx / 500.).clamp(-0.22, 0.22) - v.tilt) * k;
-        v.phase = (v.phase + dt * l.pack.spin) % l.pack.phases as f32;
-        v.bob = (self.clock * 2.4).sin() * 5.;
-        v.health_for = (v.health_for - dt).max(0.);
-        let full = if s.mode == Mode::Fire { 0.6 } else { 1. };
-        v.lit = if s.attacking() { (v.lit + dt / LIT_SECS).min(full) } else { 0. };
+    fn age(&mut self, dt: f32, floor: f32) {
+        let ends = Ends {
+            muzzle: self.anchor(|b| &b.muzzle),
+            aim: self.loaded.as_ref().map_or((0., 0.), |l| l.sim.aim),
+            laser: self.loaded.as_ref().filter(|l| l.sim.beam).map(|l| l.sim.burning()),
+            floor,
+            side: self.side(),
+        };
+        let (at, smokes) = (self.middle(), self.options.smoke);
+        let Some(l) = &mut self.loaded else { return };
+        let demo = l.sim.in_demo();
+        l.stage.leaves_holes = self.options.holes || demo;
+        l.stage.leaves_wreck = self.options.wreckage || demo;
+        // Its rotor stutters once it is close to breaking down.
+        let failing = l.sim.health <= 3;
+        let pace = if failing { self.rng.between(0., 1.3) } else { 1. };
+        self.phase = (self.phase + dt * l.pack.spin * pace) % l.pack.phases as f32;
+        self.shake -= dt;
+        self.flash.take_if(|f| {
+            f.left -= dt;
+            f.left <= 0.
+        });
+        self.puff_in -= dt;
+        if (smokes || demo) && failing && l.sim.up() && self.puff_in <= 0. {
+            self.puff_in = 0.12;
+            let from = self.rng.near((at.0, at.1 - ends.side * 0.17), 10. * ends.side / sim::DRAWN);
+            l.stage.puff(from);
+        }
+        for (cue, level) in l.stage.tick(dt, &ends) {
+            self.play(cue, level);
+        }
     }
 
-    /// A place on the pack's pictures, in the window.
-    fn anchor(&self, points: impl Fn(&Pack) -> &Vec<[f32; 2]>) -> (f32, f32) {
+    fn body(&self) -> Option<&Body> {
+        let l = self.loaded.as_ref()?;
+        l.pack.bodies.get(l.sim.body)
+    }
+
+    fn heading(&self) -> usize {
+        self.loaded.as_ref().map_or(0, |l| ((l.sim.heading + 1.) / 2. * (l.pack.headings - 1) as f32).round() as usize)
+    }
+
+    /// Where a point on its pictures is in the window.
+    fn placed(&self, [x, y]: [f32; 2]) -> At {
         let Some(l) = &self.loaded else { return (0., 0.) };
-        let (x, y) = (l.sim.x, l.sim.y + self.view.bob);
-        let Some([px, py]) = points(&l.pack).get(self.view.heading.round() as usize) else { return (x, y) };
         let (k, half) = (self.side() / l.pack.cell, l.pack.cell / 2.);
-        let (dx, dy) = ((px - half) * k, (py - half) * k);
-        let (sin, cos) = (tilt_degrees(self.view.tilt) as f32).to_radians().sin_cos();
+        let (dx, dy) = ((x - half) * k, (y - half) * k);
+        let (sin, cos) = (steps(l.sim.tilt, 3) as f32).to_radians().sin_cos();
+        let (x, y) = self.middle();
         (x + dx * cos - dy * sin, y + dx * sin + dy * cos)
     }
 
-    fn play(&mut self, cue: Cue) {
-        if self.quiet {
+    fn anchor(&self, points: impl Fn(&Body) -> &Vec<[f32; 2]>) -> At {
+        match self.body().and_then(|b| points(b).get(self.heading())) {
+            Some(p) => self.placed(*p),
+            None => self.middle(),
+        }
+    }
+
+    fn play(&mut self, cue: Cue, level: f32) {
+        let level = level * self.options.level(cue.group());
+        if self.quiet || level <= 0. {
             return;
         }
-        let Some(l) = &mut self.loaded else { return };
-        if let Some(s) = &l.sounds {
-            s.play(cue, l.sim.rng.below(s.takes(cue)));
+        if let Some(s) = self.loaded.as_ref().and_then(|l| l.sounds.as_ref()) {
+            s.play(cue, self.rng.below(s.takes(cue)), level);
+        }
+    }
+
+    /// Starts a loop, or brings it to the level it should have now.
+    fn start(&self, cue: Cue) {
+        if !self.quiet
+            && let Some(s) = self.loaded.as_ref().and_then(|l| l.sounds.as_ref())
+        {
+            s.play_loop(cue, self.options.level(cue.group()));
         }
     }
 
@@ -479,168 +462,100 @@ impl Pet {
         }
     }
 
-    fn on_event(&mut self, e: Event) {
-        let Some(l) = &mut self.loaded else { return };
-        let k = self.options.size as f32 / 100.;
+    fn on_event(&mut self, e: Event, pointer: Option<At>, cx: &mut Context<Self>) {
         match e {
-            Event::Entered => self.play(Cue::Arrive),
-            Event::Locked => self.play(Cue::Lock),
-            Event::Firing(secs) => {
-                self.burst = Some(Burst { left: secs, shot_in: 0., jingle_in: 0. });
-                if !self.quiet
-                    && let Some(s) = &l.sounds
-                {
-                    s.play_loop(Cue::Gun, 1.);
-                }
+            Event::Cue(cue, level) => return self.play(cue, level),
+            Event::Loop(cue) => {
+                self.loops.push(cue);
+                return self.start(cue);
             }
-            Event::Hit(x, y) => {
-                self.view.health_for = 1.6;
-                let sparks = one_of(&l.pack.strips.sparks, &mut l.sim);
-                let turn = quarter(&mut l.sim);
-                self.fx.extend(sparks.map(|art| Fx::still(art, turn, x, y, 90. * k, 0.25)));
-                self.play(Cue::Hit);
+            Event::Stop(cue) => {
+                self.loops.retain(|c| *c != cue);
+                return self.stop(cue);
             }
-            Event::Destroyed(x, y) => {
-                self.explode(x, y, k);
-                self.play(Cue::Explode);
-                self.play(Cue::Destroyed);
-            }
-            Event::Tamed => {
-                let (x, y) = (l.sim.x, l.sim.y);
-                self.fx.push(Fx { kind: Kind::Ring, x, y, vx: 0., vy: 0., side: 150. * k, age: 0., life: 0.6 });
-                self.play(Cue::Tame);
-            }
-            Event::Freed => self.play(Cue::Free),
-            Event::Chatter => self.play(Cue::Chatter),
+            Event::Fetch(body) => return self.fetch(body, cx),
+            Event::Wear(body, seen) => return self.wear(body, seen),
+            Event::Round(_) => self.fired(0.06, 0.05),
+            Event::Rocket(..) => self.fired(0.12, 0.12),
+            Event::Zap(_) => self.shake = self.shake.max(0.08),
+            Event::Struck(_, harmed) => self.shake = self.shake.max(if harmed { 0.25 } else { 0.15 }),
+            _ => {}
         }
-    }
-
-    fn explode(&mut self, x: f32, y: f32, k: f32) {
+        let (muzzle, eye, at) = (self.anchor(|b| &b.muzzle), self.anchor(|b| &b.eye), self.middle());
+        let (gauge, scale) = (self.gauge.unwrap_or(at), GAUGE[self.options.gauge as usize]);
+        let side = self.side();
         let Some(l) = &mut self.loaded else { return };
-        let (strips, rng) = (&l.pack.strips, &mut l.sim.rng);
-        if !strips.explosion.is_empty() {
-            self.fx.push(Fx { kind: Kind::Played(strips.explosion.clone()), x, y, vx: 0., vy: 0., side: 300. * k, age: 0., life: 0.75 });
-        }
-        for &art in &strips.sparks {
-            let turn = rng.below(12) as i16 * 30;
-            self.fx.push(Fx::still(art, turn, x, y, 300. * k, rng.between(0.5, 0.8)).growing());
-        }
-        if let Some(&art) = strips.smoke.first() {
-            for _ in 0..6 {
-                let mut f = Fx::still(art, 0, x + rng.between(-40., 40.) * k, y + rng.between(-30., 30.) * k, 90. * k, rng.between(1.4, 2.2)).growing();
-                (f.vx, f.vy) = (rng.between(-40., 40.), rng.between(-90., -40.));
-                self.fx.push(f);
-            }
-        }
-        for turns in &strips.pieces {
-            if turns.is_empty() {
-                continue;
-            }
-            let way = if rng.below(2) == 0 { -1. } else { 1. };
-            self.fx.push(Fx {
-                kind: Kind::Piece { turns: turns.clone(), at: rng.between(0., turns.len() as f32), spin: way * rng.between(6., 20.) },
-                x: x + rng.between(-30., 30.) * k,
-                y: y + rng.between(-30., 30.) * k,
-                vx: rng.between(-420., 420.),
-                vy: rng.between(-760., -280.),
-                side: l.pack.size * 0.69 * k,
-                age: 0.,
-                life: 7.,
-            });
+        let (s, aim) = (&mut l.stage, l.sim.aim);
+        match e {
+            Event::Round(to) => s.round(muzzle, to),
+            Event::Rocket(to, bend) => s.rocket(muzzle, to, bend),
+            Event::Burn(to) => s.burn(to),
+            Event::Zap(off) => s.zap(muzzle, (aim.0 + off.0, aim.1 + off.1), off),
+            Event::Struck(p, harmed) => s.struck(p, harmed),
+            Event::Bounced => s.bumped((at.0, at.1 - side * 0.27)),
+            Event::Destroyed(p) => s.explode(p),
+            Event::Sides(ours) => s.sides(eye, ours),
+            Event::Friend => s.friend(eye),
+            Event::Shock(needle) => s.shock(gauge::needle(gauge, scale, needle), pointer.unwrap_or(at)),
+            _ => {}
         }
     }
 
-    fn shoot(&mut self, dt: f32) {
-        let Some(mut b) = self.burst.take() else { return };
-        b.left -= dt;
-        let up = self.loaded.as_ref().is_some_and(|l| l.sim.up());
-        if b.left <= 0. || !up {
-            self.stop(Cue::Gun);
-            if up {
-                self.play(Cue::GunEnd);
-            }
+    /// It shot: its muzzle lights up, and it jolts.
+    fn fired(&mut self, flash: f32, shake: f32) {
+        let Some(l) = &self.loaded else { return };
+        let stars = &l.pack.strips.flash;
+        let star = stars.get(self.rng.below(stars.len())).copied();
+        self.flash = Some(Flash { left: flash, star, turn: self.rng.below(12) as i16 * 30 });
+        self.shake = self.shake.max(shake);
+    }
+
+    /// Puts the gauge up when a game starts, with the keyboard on it, and gives that back after.
+    fn keep_gauge(&mut self, room: At, window: &mut Window, cx: &mut Context<Self>) {
+        let side = self.side();
+        let Some(l) = &self.loaded else { return };
+        let game = l.sim.game.as_ref();
+        if game.is_some() == self.gauge.is_some() {
             return;
         }
-        b.shot_in -= dt;
-        while b.shot_in <= 0. {
-            b.shot_in += SHOT_EVERY;
-            self.shot();
+        let by_hand = game.is_some_and(|g| !g.auto);
+        self.gauge = game.map(|_| gauge::place(l.sim.at, side / sim::DRAWN, GAUGE[self.options.gauge as usize], room));
+        let to = if by_hand {
+            self.before = window.focused(cx);
+            Some(self.focus.clone())
+        } else {
+            self.before.take().filter(|_| self.focus.is_focused(window))
+        };
+        if let Some(to) = to {
+            window.defer(cx, move |window, cx| window.focus(&to, cx));
         }
-        b.jingle_in -= dt;
-        if b.jingle_in <= 0. {
-            b.jingle_in = 0.75;
-            self.play(Cue::Jingle);
-        }
-        self.burst = Some(b);
-    }
-
-    fn shot(&mut self) {
-        let (x, y) = self.anchor(|p| &p.muzzle);
-        let aim = self.view.aim;
-        let k = self.options.size as f32 / 100.;
-        let Some(l) = &mut self.loaded else { return };
-        let to = (aim.0 + l.sim.rng.between(-26., 26.), aim.1 + l.sim.rng.between(-20., 20.));
-        let flash = one_of(&l.pack.strips.flash, &mut l.sim);
-        let sparks = one_of(&l.pack.strips.sparks, &mut l.sim);
-        let hole = one_of(&l.pack.strips.holes, &mut l.sim);
-        let turn = quarter(&mut l.sim);
-        self.fx.push(Fx { kind: Kind::Tracer { to }, x, y, vx: 0., vy: 0., side: 0., age: 0., life: 0.05 });
-        self.fx.extend(flash.map(|art| Fx::still(art, turn, x, y, 52. * k, 0.06)));
-        self.fx.extend(sparks.map(|art| Fx::still(art, turn, to.0, to.1, 46. * k, 0.14)));
-        if let Some(art) = hole {
-            if self.holes.len() >= 150 {
-                self.holes.remove(0);
-            }
-            self.holes.push(Hole { art, x: to.0, y: to.1, side: l.sim.rng.between(12., 17.), turn, age: 0. });
-        }
-    }
-
-    fn age(&mut self, dt: f32, room: (f32, f32)) {
-        for f in &mut self.fx {
-            f.age += dt;
-            f.x += f.vx * dt;
-            f.y += f.vy * dt;
-            if let Kind::Piece { turns, at, spin } = &mut f.kind {
-                f.vy += 1100. * dt;
-                *at = (*at + *spin * dt).rem_euclid(turns.len() as f32);
-                if f.y > room.1 - 20. {
-                    f.y = room.1 - 20.;
-                    f.vy = if f.vy < 60. { 0. } else { -f.vy * 0.35 };
-                    f.vx *= 0.6;
-                    *spin *= 0.5;
-                }
-                if f.x < 20. || f.x > room.0 - 20. {
-                    f.vx *= -0.5;
-                    f.x = f.x.min(room.0 - 20.).max(20.);
-                }
-            }
-        }
-        self.fx.retain(|f| f.age < f.life);
-        self.holes.iter_mut().for_each(|h| h.age += dt);
-        self.holes.retain(|h| h.age < HOLE_SECS);
     }
 
     /// The steady sound of it flying, louder the faster it goes. Everything falls silent while
     /// Vector isn't the window in use, or during a call.
     fn keep_sound(&mut self, window: &Window) {
-        let quiet = self.hush || !window.is_window_active() || self.options.sound == Loudness::Off;
+        let quiet = self.hush || !window.is_window_active() || self.options.muted;
         let Some(l) = &self.loaded else { return };
         let Some(s) = &l.sounds else { return };
-        if quiet != self.quiet {
+        let turned = quiet != self.quiet;
+        if turned {
             self.quiet = quiet;
             self.hum = 0.;
             if quiet {
                 s.hush();
             }
         }
-        let wanted = !quiet && self.options.sound == Loudness::All && l.sim.mode != Mode::Down;
-        let level = if wanted { 0.4 + 0.6 * (l.sim.vx.hypot(l.sim.vy) / 300.).min(1.) } else { 0. };
+        let pace = (l.sim.v.0.hypot(l.sim.v.1) / 300.).min(1.);
+        let level = if quiet || !l.sim.up() { 0. } else { (0.38 + 0.62 * pace) * self.options.level(Group::Hum) };
         if level == 0. && self.hum > 0. {
             s.stop(Cue::Hum);
             self.hum = 0.;
-        } else if (level - self.hum).abs() > 0.05 {
+        } else if (level - self.hum).abs() > 0.02 || level > 0. && self.hum == 0. {
             s.play_loop(Cue::Hum, level);
             self.hum = level;
+        }
+        if turned && !quiet {
+            self.loops.iter().for_each(|cue| self.start(*cue));
         }
     }
 
@@ -648,115 +563,109 @@ impl Pet {
     fn draws(&mut self, window: &Window) -> Vec<Draw> {
         let scale = window.scale_factor();
         let side = self.side();
-        let eye = self.anchor(|p| &p.eye);
-        let Some(Loaded { pack, sim: s, .. }) = &mut self.loaded else { return vec![] };
-        let v = &self.view;
+        let (eye, muzzle, middle, heading) = (self.anchor(|b| &b.eye), self.anchor(|b| &b.muzzle), self.middle(), self.heading());
+        let lamps: Vec<(At, f32, f32, f32)> = self
+            .body()
+            .and_then(|b| b.lamps.get(heading))
+            .into_iter()
+            .flatten()
+            .map(|&[x, y, dx, dy, long, seen]| (self.placed([x, y]), dy.atan2(dx), long, seen))
+            .collect();
+        let jolt = if self.shake > 0. { self.rng.near((0., 0.), 3. * side / sim::DRAWN) } else { (0., 0.) };
+        let Some(Loaded { pack, skin, sim: s, stage, .. }) = &mut self.loaded else { return vec![] };
         let device = (side * scale).round() as u16;
         if device != self.drawn_side {
-            pack.art.resized();
             self.drawn_side = device;
+            pack.art.resized();
+            skin.iter_mut().for_each(|skin| skin.art.resized());
         }
-        let look = if s.tamed > 0. { 2 } else { s.attacking() as usize };
-        let heading = v.heading.round() as usize;
-        let body = pack.body(look, heading, v.phase as usize);
-        let light = pack.strips.light.get(heading).copied();
-        let lamps = pack.strips.lamps.get(heading).copied();
-        let searchlight = pack.strips.searchlight;
-        let light_side = side * pack.light_wide;
-        let (beams, glow) = self.options.light.steps();
-        let art = &mut pack.art;
-        // `side` is the size it is made at, `shown` the one it is drawn at.
-        let mut picture = |id: u16, (x, y): (f32, f32), side: f32, shown: f32, turn: i16, fade: u8| {
-            let made = (fade > 0).then(|| art.get(id, (side * scale).round() as u16, turn, fade)).flatten();
-            made.map(|image| Draw::Picture(square(x, y, shown), image))
-        };
-        let mut out = vec![];
-        for h in &self.holes {
-            out.extend(picture(h.art, (h.x, h.y), h.side, h.side, h.turn, faded((HOLE_SECS - h.age) / 3.)));
+        let strips = pack.strips.clone();
+        let k = side / pack.cell;
+        let full = side / sim::DRAWN;
+        let mut back = Brush { art: &mut pack.art, scale, out: vec![] };
+        stage.draw_holes(&mut back);
+        stage.draw(&mut back, side);
+        let demo = s.in_demo();
+        let lit = if demo { self.options.lamps.max(2) } else { self.options.lamps };
+        let (beam, wide, glow) = LAMPS[lit as usize];
+        let on = if s.up() && s.blink() { 1. } else { 0. };
+        // Out of the way, it doesn't shine across the whole window either.
+        let (dim, short) = if s.at_edges() { (0.55, 0.65) } else { (1., 1.) };
+        let tilt = steps(s.tilt, 3);
+        let turned = (tilt as f32).to_radians();
+        for &(at, way, long, _) in &lamps {
+            let much = beam * on * dim * (0.55 + 0.45 * long.min(1.));
+            let long = REACH[self.options.reach as usize] * full * short * long.max(0.22);
+            back.along(strips.beam, Beam { from: at, toward: way + turned, long, wide: wide * full }, [255, 179, 92], much);
         }
-        let place = (s.x, s.y + v.bob);
-        if s.mode != Mode::Down {
-            let turn = tilt_degrees(v.tilt);
-            // Light has no detail to lose, so it is made at half the size it is drawn at.
-            let made = (light_side / 2.).min(pack::MAX_SIDE as f32 / scale);
-            out.extend(light.and_then(|id| picture(id, place, made, light_side, turn, beams)));
-            if s.attacking() && beams > 0 {
-                let image = searchlight.and_then(|id| picture(id, eye, BEAM_FLAT / scale, BEAM_FLAT, 0, faded(v.lit)));
-                let long = (v.aim.0 - eye.0).hypot(v.aim.1 - eye.1);
-                if let Some(Draw::Picture(_, image)) = image {
-                    let toward = (v.aim.1 - eye.1).atan2(v.aim.0 - eye.0);
-                    let beam = Beam { from: eye, toward, long: (long * 1.15).max(1.), wide: (long * 0.28).max(40.) };
-                    out.push(Draw::Beam(beam, image));
-                }
-            }
-            out.extend(picture(body, place, side, side, turn, OPAQUE));
-            out.extend(lamps.and_then(|id| picture(id, place, side, side, turn, glow)));
+        if s.up() && s.lit > 0. && (self.options.searchlight || demo) {
+            let long = apart(eye, s.aim).max(1.);
+            let beam = Beam { from: eye, toward: toward(eye, s.aim), long: long * 1.15, wide: (long * 0.28).max(40.) };
+            back.beam(BEAM_SLOT, strips.beam, beam, [255, 64, 51], 0.55 * s.lit);
         }
-        for f in &self.fx {
-            let gone = f.age / f.life;
-            let at = (f.x, f.y);
-            match &f.kind {
-                Kind::Still { art, turn, grow } => {
-                    let shown = f.side * if *grow { 0.7 + 0.5 * gone } else { 1. };
-                    out.extend(picture(*art, at, f.side, shown, *turn, faded(1. - gone)));
-                }
-                Kind::Played(strip) => {
-                    let frame = ((gone * strip.len() as f32) as usize).min(strip.len() - 1);
-                    out.extend(picture(strip[frame], at, f.side, f.side, 0, OPAQUE));
-                }
-                Kind::Piece { turns, at: turn, .. } => {
-                    let id = turns[(*turn as usize).min(turns.len() - 1)];
-                    out.extend(picture(id, at, f.side, f.side, 0, faded(f.life - f.age)));
-                }
-                Kind::Tracer { to } => out.push(Draw::Shape(line(at, *to, 1.), ca(255, 233, 168, 0.9))),
-                Kind::Ring => {
-                    let r = f.side * (0.33 + 0.67 * gone);
-                    out.push(Draw::Shape(ring(at, r, 2., 1.), ca(120, 255, 150, 1. - gone)));
-                }
-            }
-        }
+        let mut out = back.out;
         if !s.up() {
             return out;
         }
-        let half = side / 2.;
-        if v.health_for > 0. {
-            let wide = side * 0.48;
-            let step = wide / sim::HEALTH as f32;
-            for i in 0..sim::HEALTH {
-                let color = if i < s.health { ca(255, 106, 77, 1.) } else { ca(255, 255, 255, 0.15) };
-                let left = s.x - wide / 2. + i as f32 * step;
-                out.push(Draw::Bar(Bounds::new(spot((left, s.y + half)), size(px(step - 2.5), px(5.))), color));
-            }
+        if let Some(skin) = skin {
+            let look = if s.ours { 2 } else { s.attacking() as usize };
+            let id = skin.picture(look, heading, self.phase as usize);
+            // Scorched, once it is close to breaking down.
+            let tint = if s.health < 3 { [191; 3] } else { PLAIN };
+            let mut body = Brush { art: &mut skin.art, scale, out };
+            body.picture(Some(id), (middle.0 + jolt.0, middle.1 + jolt.1), side, side, tilt, tint, 1.);
+            out = body.out;
         }
-        if s.tamed > 0. {
-            let wide = side * 0.45;
-            let from = spot((s.x - wide / 2., s.y - half));
-            out.push(Draw::Bar(Bounds::new(from, size(px(wide), px(4.))), ca(255, 255, 255, 0.15)));
-            out.push(Draw::Bar(Bounds::new(from, size(px(wide * s.tamed / TAMED_SECS), px(4.))), ca(120, 255, 150, 1.)));
+        let mut front = Brush { art: &mut pack.art, scale, out };
+        for &(at, _, _, seen) in &lamps {
+            front.picture(strips.flare, at, 32. * k, 32. * k, 0, [255, 217, 140], glow * seen * on);
         }
-        if let Some(p) = &self.press
-            && !p.spent
-            && p.held > 0.1
-        {
-            out.push(Draw::Shape(ring(place, half * 1.2, 4., (p.held / HOLD_SECS).min(1.)), ca(120, 255, 150, 0.9)));
+        if let Some(f) = &self.flash {
+            let much = (f.left / 0.12).min(1.);
+            let cone = Beam { from: muzzle, toward: toward(muzzle, s.aim), long: 80. * k, wide: 46. * k };
+            front.along(strips.cone, cone, PLAIN, 0.9 * much);
+            front.picture(f.star, muzzle, 68. * k, 68. * k, f.turn, PLAIN, much);
         }
-        out
+        if let (Some(game), Some(at)) = (&s.game, self.gauge) {
+            gauge::draw(game, at, GAUGE[self.options.gauge as usize], &mut front);
+        }
+        front.out
     }
 
     /// The part of it a click lands on, inside its rotor's sweep.
-    fn body(&self) -> Option<Bounds<Pixels>> {
-        let s = &self.loaded.as_ref().filter(|l| l.sim.up())?.sim;
+    fn reach(&self) -> Option<Bounds<Pixels>> {
+        self.loaded.as_ref().filter(|l| l.sim.up())?;
         let (w, h) = (self.side() * 0.62, self.side() * 0.55);
-        Some(Bounds::new(spot((s.x - w / 2., s.y + self.view.bob - h / 2.)), size(px(w), px(h))))
+        let (x, y) = self.middle();
+        Some(Bounds::new(spot((x - w / 2., y - h / 2.)), size(px(w), px(h))))
+    }
+
+    fn dragged(&mut self, p: At) {
+        let (Some(press), Some(l)) = (&mut self.press, &mut self.loaded) else { return };
+        if !press.held && apart(press.from, p) > DRAG {
+            press.held = true;
+            l.sim.grab(press.from);
+        }
+        if press.held {
+            l.sim.carry(p);
+        }
     }
 
     fn released(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.press.take()
-            && !p.spent
-            && let Some(l) = &mut self.loaded
-        {
-            l.sim.hit(p.x, p.y);
+        if let (Some(press), Some(l)) = (self.press.take(), &mut self.loaded) {
+            if press.held { l.sim.throw() } else { l.sim.click(press.from) }
         }
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(l) = &mut self.loaded else { return };
+        match e.keystroke.key.as_str() {
+            "space" | "enter" => l.sim.stop_needle(),
+            "escape" => l.sim.quit_game(),
+            _ => return,
+        }
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -774,74 +683,8 @@ impl Pet {
     }
 }
 
-impl Fx {
-    fn still(art: u16, turn: i16, x: f32, y: f32, side: f32, life: f32) -> Self {
-        Self { kind: Kind::Still { art, turn, grow: false }, x, y, vx: 0., vy: 0., side, age: 0., life }
-    }
-
-    fn growing(mut self) -> Self {
-        if let Kind::Still { grow, .. } = &mut self.kind {
-            *grow = true;
-        }
-        self
-    }
-}
-
-fn one_of(strip: &Strip, sim: &mut Sim) -> Option<u16> {
-    strip.get(sim.rng.below(strip.len())).copied()
-}
-
-/// A turn that makes one picture look like several.
-fn quarter(sim: &mut Sim) -> i16 {
-    sim.rng.below(8) as i16 * 45
-}
-
-fn tilt_degrees(tilt: f32) -> i16 {
-    (tilt.to_degrees() / 3.).round() as i16 * 3
-}
-
-fn faded(left: f32) -> u8 {
-    (left.clamp(0., 1.) * OPAQUE as f32).ceil() as u8
-}
-
-fn spot((x, y): (f32, f32)) -> Point<Pixels> {
-    point(px(x), px(y))
-}
-
-fn square(x: f32, y: f32, side: f32) -> Bounds<Pixels> {
-    Bounds::new(spot((x - side / 2., y - side / 2.)), size(px(side), px(side)))
-}
-
-/// Lays a picture at `flat` out as `beam`: its bottom edge's middle where the beam starts, its top
-/// where it ends.
-fn laid_out(flat: Bounds<Pixels>, beam: Beam, scale: f32) -> gpui::Projection {
-    let (w, h) = (f32::from(flat.size.width), f32::from(flat.size.height));
-    let (x, y) = (f32::from(flat.origin.x) + w / 2., f32::from(flat.origin.y) + h);
-    let (sin, cos) = beam.toward.sin_cos();
-    // What a step right, then a step down, on the picture comes to in the window.
-    let (right, down) = ((-sin * beam.wide / w, cos * beam.wide / w), (-cos * beam.long / h, -sin * beam.long / h));
-    let row = |right: f32, down: f32, from: f32| [right, down, (from - right * x - down * y) * scale];
-    gpui::Projection::new(
-        [row(right.0, down.0, beam.from.0), row(right.1, down.1, beam.from.1), [0., 0., 1.]],
-        [0.; 6],
-    )
-}
-
-/// A line `half` pixels either side of its middle.
-fn line(a: (f32, f32), b: (f32, f32), half: f32) -> Vec<Point<Pixels>> {
-    let d = (b.0 - a.0).hypot(b.1 - a.1).max(0.01);
-    let (nx, ny) = ((b.1 - a.1) / d * half, (a.0 - b.0) / d * half);
-    vec![spot((a.0 + nx, a.1 + ny)), spot((b.0 + nx, b.1 + ny)), spot((b.0 - nx, b.1 - ny)), spot((a.0 - nx, a.1 - ny))]
-}
-
-/// `part` of a circle, clockwise from the top.
-fn ring(middle: (f32, f32), radius: f32, thick: f32, part: f32) -> Vec<Point<Pixels>> {
-    let steps = (64. * part).ceil().max(2.) as usize;
-    let on = |r: f32, i: usize| {
-        let a = std::f32::consts::TAU * part * i as f32 / steps as f32;
-        spot((middle.0 + r * a.sin(), middle.1 - r * a.cos()))
-    };
-    (0..=steps).map(|i| on(radius, i)).chain((0..=steps).rev().map(|i| on(radius - thick, i))).collect()
+fn rota(bodies: &[Body], o: &Options) -> Vec<usize> {
+    o.rota(&bodies.iter().map(|b| b.key.as_str()).collect::<Vec<_>>())
 }
 
 impl Render for Pet {
@@ -849,70 +692,39 @@ impl Render for Pet {
         if self.loaded.is_none() {
             return div().into_any_element();
         }
-        self.advance(window);
+        self.advance(window, cx);
         self.keep_sound(window);
         let draws = self.draws(window);
-        let body = self.body();
+        let reach = self.reach();
         self.pace(window, cx);
         let through = self.options.through;
         let behavior = if through { HitboxBehavior::Normal } else { HitboxBehavior::BlockMouseExceptScroll };
         let pet = cx.entity().downgrade();
-        canvas(
-            move |room, window, _| body.map(|b| window.insert_hitbox(b + room.origin, behavior)),
-            move |room, hit, window, _| {
+        let layer = canvas(
+            move |room, window, _| reach.map(|b| window.insert_hitbox(b + room.origin, behavior)),
+            move |room, hit, window, cx| {
                 for d in draws {
-                    match d {
-                        Draw::Picture(at, image) => {
-                            let at = at + room.origin;
-                            window.paint_image(at, at, Default::default(), image, 0, false).ok();
-                        }
-                        Draw::Bar(at, color) => window.paint_quad(fill(at + room.origin, color)),
-                        Draw::Beam(beam, image) => {
-                            let flat = Bounds::new(room.origin, size(px(BEAM_FLAT), px(BEAM_FLAT)));
-                            let from = (beam.from.0 + f32::from(room.origin.x), beam.from.1 + f32::from(room.origin.y));
-                            window.set_projection(BEAM_SLOT, laid_out(flat, Beam { from, ..beam }, window.scale_factor()));
-                            // A layer over all of it: what is drawn above what goes by where a
-                            // picture lies flat.
-                            window.paint_layer(room, |window| {
-                                window.with_projection(BEAM_SLOT, |window| {
-                                    window.paint_image(flat, flat, Default::default(), image, 0, false).ok();
-                                });
-                            });
-                        }
-                        Draw::Shape(pts, color) => {
-                            let pts: Vec<_> = pts.into_iter().map(|p| p + room.origin).collect();
-                            let mut b = PathBuilder::fill();
-                            b.add_polygon(&pts, true);
-                            if let Ok(path) = b.build() {
-                                window.paint_path(path, color);
-                            }
-                        }
-                    }
+                    d.paint(room, window, cx);
                 }
-                let Some(hit) = hit else { return };
-                let (down, origin) = (pet.clone(), room.origin);
-                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble || !hit.is_hovered(window) {
+                let origin = room.origin;
+                let at = move |p: gpui::Point<Pixels>| (f32::from(p.x - origin.x), f32::from(p.y - origin.y));
+                let (moved, up) = (pet.clone(), pet.clone());
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
                         return;
                     }
-                    match e.button {
-                        MouseButton::Left if !through => {
-                            let at = e.position - origin;
-                            let press = Press { x: f32::from(at.x), y: f32::from(at.y), held: 0., spent: false };
-                            down.update(cx, |p, _| p.press = Some(press)).ok();
-                        }
-                        MouseButton::Right => {
-                            // Outside the pet's own update: the menu reads it.
-                            let Ok(app) = down.read_with(cx, |p, _| p.app.clone()) else { return };
-                            app.update(cx, |app, cx| app.pet_menu(e.position, cx)).ok();
-                        }
-                        _ => return,
-                    }
-                    cx.stop_propagation();
+                    moved
+                        .update(cx, |p, cx| match e.pressed_button {
+                            _ if p.press.is_none() => {}
+                            Some(MouseButton::Left) => p.dragged(at(e.position)),
+                            // Let go of outside the window.
+                            _ => p.released(cx),
+                        })
+                        .ok();
                 });
                 window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                        pet.update(cx, |p, cx| {
+                        up.update(cx, |p, cx| {
                             if p.press.is_some() {
                                 p.released(cx);
                             }
@@ -920,41 +732,53 @@ impl Render for Pet {
                         .ok();
                     }
                 });
+                let Some(hit) = hit else { return };
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || !hit.is_hovered(window) {
+                        return;
+                    }
+                    match e.button {
+                        MouseButton::Left if !through => {
+                            let press = Press { from: at(e.position), held: false };
+                            pet.update(cx, |p, _| p.press = Some(press)).ok();
+                        }
+                        MouseButton::Right => {
+                            // Outside the pet's own update: the menu reads it.
+                            let Ok(app) = pet.read_with(cx, |p, _| p.app.clone()) else { return };
+                            app.update(cx, |app, cx| app.pet_menu(e.position, cx)).ok();
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                });
             },
         )
-        .size_full()
-        .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_ring_closes_on_itself_and_part_of_one_does_not() {
-        let whole = ring((0., 0.), 10., 2., 1.);
-        let (a, b) = (whole[0], whole[whole.len() / 2 - 1]);
-        assert!((f32::from(a.x) - f32::from(b.x)).abs() < 0.01 && (f32::from(a.y) - f32::from(b.y)).abs() < 0.01);
-        let half = ring((0., 0.), 10., 2., 0.5);
-        assert!((f32::from(half[half.len() / 2 - 1].y) - 10.).abs() < 0.01);
-    }
-
-    #[test]
-    fn a_beam_runs_from_the_eye_to_past_its_target() {
-        let flat = Bounds::new(spot((10., 20.)), size(px(128.), px(128.)));
-        let down = Beam { from: (300., 200.), toward: std::f32::consts::FRAC_PI_2, long: 400., wide: 100. };
-        let p = laid_out(flat, down, 2.);
-        // On device pixels, as the shader reads it.
-        let at = |x: f32, y: f32| [0usize, 1].map(|i| (p.rows[i][0] * x * 2. + p.rows[i][1] * y * 2. + p.rows[i][2]).round());
-        assert_eq!(at(74., 148.), [600., 400.]);
-        assert_eq!(at(74., 20.), [600., 1200.]);
-        assert_eq!((at(10., 20.), at(138., 20.)), ([700., 1200.], [500., 1200.]));
-    }
-
-    #[test]
-    fn fading_and_tilting_go_in_steps() {
-        assert_eq!((faded(1.), faded(5.), faded(0.01), faded(0.), faded(-1.)), (OPAQUE, OPAQUE, 1, 0, 0));
-        assert_eq!((tilt_degrees(0.01), tilt_degrees(0.22), tilt_degrees(-0.22)), (0, 12, -12));
+        .size_full();
+        let by_hand = self.loaded.as_ref().and_then(|l| l.sim.game.as_ref()).is_some_and(|g| !g.auto);
+        let gauge = self.gauge.filter(|_| by_hand).map(|(x, y)| {
+            let k = GAUGE[self.options.gauge as usize];
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(gauge::SIZE.0 * k))
+                .h(px(gauge::SIZE.1 * k))
+                .occlude()
+                .track_focus(&self.focus)
+                // Keeps the app's own keys off it, as a menu does.
+                .key_context("Menu") // i18n-exempt: key context
+                .on_key_down(cx.listener(|p, e: &KeyDownEvent, _, cx| p.key(e, cx)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|p, _: &MouseDownEvent, _, cx| {
+                        if let Some(l) = &mut p.loaded {
+                            l.sim.stop_needle();
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        });
+        div().size_full().relative().child(layer).children(gauge).into_any_element()
     }
 }

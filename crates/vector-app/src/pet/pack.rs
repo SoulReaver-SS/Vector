@@ -1,6 +1,7 @@
-//! A pet's look and voice, read from a folder the user put in `pets/` in the data directory: a
-//! `pet.json` naming its pictures and sounds. Pictures stay as stored and are made ready at the
-//! size and turn they are drawn at, the most recent ones kept.
+//! A pet's looks and voice, read from a folder the user put in `pets/` in the data directory: a
+//! `pet.json` naming its pictures and sounds. It may come as several bodies to change between,
+//! each read when it is wanted. Pictures stay as stored and are made ready at the size, turn and
+//! colour they are drawn at, the most recent ones kept.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +11,7 @@ use gpui::RenderImage;
 use image::{Rgba, RgbaImage};
 use serde::Deserialize;
 
+use super::sim::{Traits, Weapon};
 use super::sound::{Clips, Cue};
 
 pub const MANIFEST: &str = "pet.json";
@@ -17,11 +19,14 @@ pub const MANIFEST: &str = "pet.json";
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_FILES: usize = 2000;
 const MAX_TOTAL: usize = 96 * 1024 * 1024;
-pub const MAX_SIDE: u32 = 1024;
-/// Ready pictures kept: a few turns of the rotor at every nearby tilt.
-const KEPT: usize = 160;
-/// Steps a fading picture goes through.
-pub const OPAQUE: u8 = 6;
+const MAX_BODIES: usize = 32;
+const MAX_SIDE: u32 = 1024;
+/// Ready pictures kept: a few turns of the rotor at every nearby tilt, and a fight's effects.
+const KEPT: usize = 240;
+/// The steps a picture's strength goes in.
+pub const FULL: u8 = 32;
+/// A picture's own colours.
+pub const PLAIN: [u8; 3] = [255; 3];
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Looks {
@@ -34,24 +39,33 @@ pub struct Looks {
     pub tamed: Option<String>,
 }
 
+/// Its effects' pictures, all of them optional. Those one picture stands for are drawn in the
+/// colour their moment calls for, so they are best white.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Effects {
     pub explosion: Vec<String>,
+    /// At the muzzle: a star, and a cone pointing up from the middle of its bottom edge.
     pub flash: Vec<String>,
+    pub cone: Option<String>,
     pub sparks: Vec<String>,
     pub holes: Vec<String>,
-    pub smoke: Vec<String>,
+    pub scorch: Option<String>,
+    pub smoke: Option<String>,
     /// What it breaks into: each piece's pictures, one per turn.
     pub pieces: Vec<Vec<String>>,
-    /// The light it throws, drawn behind it: a picture per heading, with `{heading}` filled in.
-    pub light: Option<String>,
-    /// How far the `light` pictures reach across, in the same pixels as `cell`.
-    pub light_size: f32,
-    /// Its lamps' own glow, drawn over it: a picture per heading, the size of `frames`.
-    pub lamps: Option<String>,
-    /// A beam pointing up from the middle of its bottom edge, laid from `eye` to what it aims at.
-    pub searchlight: Option<String>,
+    /// The side of those, in the pixels `cell` counts; `cell` itself when not given.
+    pub piece_size: Option<f32>,
+    pub glow: Option<String>,
+    pub burst: Option<String>,
+    /// A bullet, a rocket's fire and a beam of light, pointing up like `cone`.
+    pub streak: Option<String>,
+    pub trail: Option<String>,
+    pub beam: Option<String>,
+    /// Where an arc strikes.
+    pub arc: Option<String>,
+    /// A lamp, seen from the front.
+    pub flare: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -61,33 +75,52 @@ pub struct Sound {
     pub volume: f32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct Manifest {
-    pub name: String,
-    /// How wide it is drawn at 100%.
-    #[serde(default = "width")]
-    pub size: f32,
-    /// The pictures' side in pixels, which `eye` and `muzzle` are measured in.
-    pub cell: f32,
+/// A lamp: where it is, the way it shines, how far of its full reach, and how much of it shows.
+pub type Lamp = [f32; 6];
+
+/// One of a pack's bodies. What it leaves out is the pack's own.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Form {
+    key: String,
+    name: Option<String>,
     /// A picture's path, with `{look}`, `{heading}` and `{phase}` filled in. Headings run from
     /// facing left to facing right, phases through one loop of its movement.
-    pub frames: String,
-    pub looks: Looks,
-    pub headings: usize,
-    pub phases: usize,
+    frames: Option<String>,
+    looks: Option<Looks>,
+    /// Where it looks from, per heading.
+    eye: Option<Vec<[f32; 2]>>,
+    /// Where it shoots from, per heading; its eye when not given.
+    muzzle: Option<Vec<[f32; 2]>>,
+    lamps: Option<Vec<Vec<Lamp>>>,
+    weapon: Option<Weapon>,
+    ally: bool,
+    tough: bool,
+    hard: bool,
+    /// By the names in [`Cue::name`].
+    sounds: HashMap<String, Sound>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Manifest {
+    name: String,
+    /// How wide it is drawn at 100%.
+    #[serde(default = "width")]
+    size: f32,
+    /// The pictures' side in pixels, which every place on them is measured in.
+    cell: f32,
+    headings: usize,
+    phases: usize,
     /// Phases a second.
     #[serde(default = "spin")]
-    pub spin: f32,
-    /// Where it looks from, per heading.
+    spin: f32,
     #[serde(default)]
-    pub eye: Vec<[f32; 2]>,
-    /// Where it shoots from, per heading. Without it, it never does.
+    effects: Effects,
+    /// The pack's own answer to everything a body can say.
+    #[serde(flatten)]
+    own: Form,
     #[serde(default)]
-    pub muzzle: Vec<[f32; 2]>,
-    #[serde(default)]
-    pub effects: Effects,
-    #[serde(default)]
-    pub sounds: HashMap<String, Sound>,
+    bodies: Vec<Form>,
 }
 
 fn one() -> f32 {
@@ -109,39 +142,104 @@ pub type Strip = Vec<u16>;
 pub struct Strips {
     pub explosion: Strip,
     pub flash: Strip,
+    pub cone: Option<u16>,
     pub sparks: Strip,
     pub holes: Strip,
-    pub smoke: Strip,
+    pub scorch: Option<u16>,
+    pub smoke: Option<u16>,
     pub pieces: Vec<Strip>,
-    /// One per heading, or none.
-    pub light: Strip,
-    pub lamps: Strip,
-    pub searchlight: Option<u16>,
+    /// How wide a piece is against a body.
+    pub piece_wide: f32,
+    pub glow: Option<u16>,
+    pub burst: Option<u16>,
+    pub streak: Option<u16>,
+    pub trail: Option<u16>,
+    pub beam: Option<u16>,
+    pub arc: Option<u16>,
+    pub flare: Option<u16>,
+}
+
+pub struct Body {
+    pub key: String,
+    pub name: String,
+    pub traits: Traits,
+    pub eye: Vec<[f32; 2]>,
+    pub muzzle: Vec<[f32; 2]>,
+    pub lamps: Vec<Vec<Lamp>>,
+    frames: String,
+    looks: Looks,
 }
 
 pub struct Pack {
-    pub name: String,
+    dir: PathBuf,
     pub size: f32,
     pub cell: f32,
     pub headings: usize,
     pub phases: usize,
     pub spin: f32,
-    /// How many times the body's width its light is.
-    pub light_wide: f32,
-    pub eye: Vec<[f32; 2]>,
-    pub muzzle: Vec<[f32; 2]>,
-    /// Calm, alert, tamed: where each look's pictures start.
-    looks: [u16; 3],
-    pub strips: Strips,
+    /// At least one.
+    pub bodies: Vec<Body>,
+    pub strips: Arc<Strips>,
+    /// The effects' pictures.
     pub art: Art,
     pub clips: Option<Clips>,
 }
 
-impl Pack {
-    pub fn body(&self, look: usize, heading: usize, phase: usize) -> u16 {
+/// What reading a body's pictures needs, for a background thread.
+pub struct Order {
+    dir: PathBuf,
+    frames: String,
+    looks: Looks,
+    headings: usize,
+    phases: usize,
+}
+
+/// A body's pictures.
+pub struct Skin {
+    pub body: usize,
+    headings: usize,
+    phases: usize,
+    /// Calm, alert, tamed: where each look's pictures start.
+    looks: [u16; 3],
+    pub art: Art,
+}
+
+impl Skin {
+    pub fn picture(&self, look: usize, heading: usize, phase: usize) -> u16 {
         let h = heading.min(self.headings - 1);
         self.looks[look.min(2)] + (h * self.phases + phase % self.phases) as u16
     }
+}
+
+impl Pack {
+    pub fn order(&self, body: usize) -> Option<Order> {
+        let b = self.bodies.get(body)?;
+        let (headings, phases) = (self.headings, self.phases);
+        Some(Order { dir: self.dir.clone(), frames: b.frames.clone(), looks: b.looks.clone(), headings, phases })
+    }
+}
+
+/// Reads a body's pictures, so it suits a background thread.
+pub fn skin(body: usize, o: &Order) -> Result<Skin, String> {
+    let mut from = Reader::new(&o.dir);
+    let mut art = Art::default();
+    let mut look = |look: &str| -> Result<u16, String> {
+        let start = art.files.len() as u16;
+        for heading in 0..o.headings {
+            for phase in 0..o.phases {
+                let name = o.frames.replace("{look}", look).replace("{heading}", &heading.to_string());
+                from.picture(&mut art, &name.replace("{phase}", &phase.to_string()))?;
+            }
+        }
+        Ok(start)
+    };
+    let calm = look(&o.looks.calm)?;
+    let mut other = |name: &Option<String>| match name {
+        Some(name) => look(name),
+        None => Ok(calm),
+    };
+    let looks = [calm, other(&o.looks.alert)?, other(&o.looks.tamed)?];
+    Ok(Skin { body, headings: o.headings, phases: o.phases, looks, art })
 }
 
 /// `name` inside `dir`, refusing one that would lead out of it.
@@ -157,7 +255,11 @@ struct Reader<'a> {
     total: usize,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self { dir, files: 0, total: 0 }
+    }
+
     fn read(&mut self, name: &str) -> Result<Vec<u8>, String> {
         let path = inside(self.dir, name)?;
         let len = std::fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?.len();
@@ -173,6 +275,10 @@ impl Reader<'_> {
         let bytes = self.read(name)?;
         art.files.push(bytes);
         Ok((art.files.len() - 1) as u16)
+    }
+
+    fn maybe(&mut self, art: &mut Art, name: &Option<String>) -> Result<Option<u16>, String> {
+        name.as_ref().map(|n| self.picture(art, n)).transpose()
     }
 
     fn strip(&mut self, art: &mut Art, names: &[String]) -> Result<Strip, String> {
@@ -193,89 +299,120 @@ pub fn list(root: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// Reads every file the pack names, so it suits a background thread.
+/// Reads all of the pack but its bodies' pictures, so it suits a background thread.
 pub fn load(dir: &Path) -> Result<Pack, String> {
-    let mut from = Reader { dir, files: 0, total: 0 };
+    let mut from = Reader::new(dir);
     let m: Manifest = serde_json::from_slice(&from.read(MANIFEST)?).map_err(|e| format!("{MANIFEST}: {e}"))?;
     if m.headings == 0 || m.phases == 0 || m.headings.saturating_mul(m.phases) > MAX_FILES || m.cell.is_nan() || m.cell < 1. {
         return Err(format!("{MANIFEST}: headings, phases and cell must be at least 1")); // i18n-exempt: logged only
     }
     let mut art = Art::default();
-    let mut look = |art: &mut Art, look: &str| -> Result<u16, String> {
-        let start = art.files.len() as u16;
-        for heading in 0..m.headings {
-            for phase in 0..m.phases {
-                let name = m
-                    .frames
-                    .replace("{look}", look)
-                    .replace("{heading}", &heading.to_string())
-                    .replace("{phase}", &phase.to_string());
-                from.picture(art, &name)?;
-            }
-        }
-        Ok(start)
-    };
-    let calm = look(&mut art, &m.looks.calm)?;
-    let mut other = |name: &Option<String>| match name {
-        Some(name) => look(&mut art, name),
-        None => Ok(calm),
-    };
-    let looks = [calm, other(&m.looks.alert)?, other(&m.looks.tamed)?];
     let e = &m.effects;
-    let each_heading = |name: &Option<String>| -> Vec<String> {
-        name.iter().flat_map(|n| (0..m.headings).map(move |h| n.replace("{heading}", &h.to_string()))).collect()
-    };
     let strips = Strips {
         explosion: from.strip(&mut art, &e.explosion)?,
         flash: from.strip(&mut art, &e.flash)?,
+        cone: from.maybe(&mut art, &e.cone)?,
         sparks: from.strip(&mut art, &e.sparks)?,
         holes: from.strip(&mut art, &e.holes)?,
-        smoke: from.strip(&mut art, &e.smoke)?,
+        scorch: from.maybe(&mut art, &e.scorch)?,
+        smoke: from.maybe(&mut art, &e.smoke)?,
         pieces: e.pieces.iter().map(|p| from.strip(&mut art, p)).collect::<Result<_, _>>()?,
-        light: from.strip(&mut art, &each_heading(&e.light))?,
-        lamps: from.strip(&mut art, &each_heading(&e.lamps))?,
-        searchlight: e.searchlight.as_ref().map(|n| from.picture(&mut art, n)).transpose()?,
+        piece_wide: (e.piece_size.unwrap_or(m.cell) / m.cell).clamp(0.01, 2.),
+        glow: from.maybe(&mut art, &e.glow)?,
+        burst: from.maybe(&mut art, &e.burst)?,
+        streak: from.maybe(&mut art, &e.streak)?,
+        trail: from.maybe(&mut art, &e.trail)?,
+        beam: from.maybe(&mut art, &e.beam)?,
+        arc: from.maybe(&mut art, &e.arc)?,
+        flare: from.maybe(&mut art, &e.flare)?,
     };
+    let forms = if m.bodies.is_empty() { vec![Form { sounds: HashMap::new(), ..m.own.clone() }] } else { m.bodies };
     let mut clips = Clips::new();
-    for cue in Cue::ALL {
-        if let Some(s) = m.sounds.get(cue.name()) {
-            let files = s.files.iter().map(|f| from.read(f)).collect::<Result<_, _>>()?;
-            clips.insert(cue, (files, s.volume.clamp(0., 1.)));
+    let mut voices = |body: Option<usize>, sounds: &HashMap<String, Sound>| -> Result<(), String> {
+        for cue in Cue::ALL {
+            if let Some(s) = sounds.get(cue.name()) {
+                let files = s.files.iter().map(|f| from.read(f)).collect::<Result<_, _>>()?;
+                clips.insert((body, cue), (files, s.volume.clamp(0., 1.)));
+            }
         }
+        Ok(())
+    };
+    voices(None, &m.own.sounds)?;
+    let mut bodies = vec![];
+    for (i, f) in forms.into_iter().take(MAX_BODIES).enumerate() {
+        voices(Some(i), &f.sounds)?;
+        let own = &m.own;
+        let (Some(frames), Some(looks)) = (f.frames.or(own.frames.clone()), f.looks.or(own.looks.clone())) else {
+            return Err(format!("{MANIFEST}: no frames or looks for body {i}")); // i18n-exempt: logged only
+        };
+        let eye = per_heading(f.eye.or(own.eye.clone()), m.headings);
+        let mut muzzle = per_heading(f.muzzle.or(own.muzzle.clone()), m.headings);
+        // One that says where its gun is has one.
+        let armed = if muzzle.is_empty() { Weapon::None } else { Weapon::Gun };
+        if muzzle.is_empty() {
+            muzzle.clone_from(&eye);
+        }
+        bodies.push(Body {
+            name: f.name.unwrap_or_else(|| m.name.clone()),
+            traits: Traits { weapon: f.weapon.or(own.weapon).unwrap_or(armed), ally: f.ally, tough: f.tough, hard: f.hard, broken: false },
+            eye,
+            muzzle,
+            lamps: per_heading(f.lamps.or(own.lamps.clone()), m.headings),
+            key: f.key,
+            frames,
+            looks,
+        });
     }
-    let per_heading = |v: Vec<[f32; 2]>| if v.len() == m.headings { v } else { vec![] };
     Ok(Pack {
-        name: m.name,
+        dir: dir.to_path_buf(),
         size: m.size.clamp(24., 600.),
         cell: m.cell,
         headings: m.headings,
         phases: m.phases,
         spin: m.spin.clamp(0., 120.),
-        light_wide: (m.effects.light_size / m.cell).clamp(1., 6.),
-        eye: per_heading(m.eye),
-        muzzle: per_heading(m.muzzle),
-        looks,
-        strips,
+        bodies,
+        strips: Arc::new(strips),
         art,
         clips: Some(clips),
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Ready {
-    art: u16,
-    side: u16,
-    turn: i16,
-    fade: u8,
+/// One for each heading, or none at all.
+fn per_heading<T>(v: Option<Vec<T>>, headings: usize) -> Vec<T> {
+    v.filter(|v| v.len() == headings).unwrap_or_default()
 }
 
-/// The pack's pictures: stored, at their drawn size, and ready to paint.
+/// A picture as it is wanted: `wide` by `high` device pixels, turned clockwise about its middle,
+/// in this colour, at this much of [`FULL`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ask {
+    pub art: u16,
+    pub wide: u16,
+    pub high: u16,
+    pub turn: i16,
+    pub tint: [u8; 3],
+    pub strength: u8,
+}
+
+/// One made ready. It has `scale` pixels for each asked for: none is ever made larger than it is
+/// stored, as the graphics card scales just as well.
+#[derive(Clone)]
+pub struct Made {
+    pub image: Arc<RenderImage>,
+    pub wide: u32,
+    pub high: u32,
+    pub scale: f32,
+}
+
+type Scaled = Option<(Arc<RgbaImage>, f32)>;
+
+/// Pictures: stored, at their drawn size, and ready to paint.
 #[derive(Default)]
 pub struct Art {
     files: Vec<Vec<u8>>,
     /// Premultiplied, so scaling and turning never mix a transparent pixel's colour in.
-    sized: HashMap<(u16, u16), Option<Arc<RgbaImage>>>,
-    ready: HashMap<Ready, (Arc<RenderImage>, u64)>,
+    sized: HashMap<(u16, u16, u16), Scaled>,
+    ready: HashMap<Ask, (Made, u64)>,
     uses: u64,
 }
 
@@ -286,34 +423,48 @@ impl Art {
         self.ready.clear();
     }
 
-    /// Picture `art`, `side` device pixels wide, turned by `turn` degrees clockwise and at
-    /// `fade` of [`OPAQUE`]. None for a file that isn't a picture.
-    pub fn get(&mut self, art: u16, side: u16, turn: i16, fade: u8) -> Option<Arc<RenderImage>> {
-        let key = Ready { art, side: side.max(1), turn: turn.rem_euclid(360), fade: fade.min(OPAQUE) };
+    /// None for a file that isn't a picture, or one asked for at no strength.
+    pub fn get(&mut self, ask: Ask) -> Option<Made> {
+        let (wide, high) = (ask.wide.max(1), ask.high.max(1));
+        let ask = Ask { turn: ask.turn.rem_euclid(360), strength: ask.strength.min(FULL), wide, high, ..ask };
+        if ask.strength == 0 {
+            return None;
+        }
         self.uses += 1;
-        if let Some((image, used)) = self.ready.get_mut(&key) {
+        if let Some((made, used)) = self.ready.get_mut(&ask) {
             *used = self.uses;
-            return Some(image.clone());
+            return Some(made.clone());
         }
         let files = &self.files;
-        let sized = self
+        let (sized, scale) = self
             .sized
-            .entry((art, key.side))
-            .or_insert_with(|| files.get(art as usize).and_then(|b| at_size(b, key.side as u32)).map(Arc::new))
+            .entry((ask.art, ask.wide, ask.high))
+            .or_insert_with(|| {
+                let stored = files.get(ask.art as usize)?;
+                at_size(stored, ask.wide as u32, ask.high as u32).map(|(img, k)| (Arc::new(img), k))
+            })
             .clone()?;
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(crate::media::to_bgra(turned(&sized, key.turn, key.fade)))]));
+        let img = turned(&sized, ask.turn, ask.tint, ask.strength);
+        let (wide, high) = img.dimensions();
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(crate::media::to_bgra(img))]));
+        let made = Made { image, wide, high, scale };
         if self.ready.len() >= KEPT
             && let Some(oldest) = self.ready.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k)
         {
             self.ready.remove(&oldest);
         }
-        self.ready.insert(key, (image.clone(), self.uses));
-        Some(image)
+        // Many sizes are only passed through, as a tracer's.
+        if self.sized.len() > KEPT * 2 {
+            self.sized.clear();
+        }
+        self.ready.insert(ask, (made.clone(), self.uses));
+        Some(made)
     }
 }
 
-/// Decodes `bytes` to `side` pixels wide, premultiplied.
-fn at_size(bytes: &[u8], side: u32) -> Option<RgbaImage> {
+/// Decodes `bytes` to `wide` by `high` pixels, or as near as they reach, premultiplied; and how
+/// much of what was asked that is.
+fn at_size(bytes: &[u8], wide: u32, high: u32) -> Option<(RgbaImage, f32)> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -324,33 +475,45 @@ fn at_size(bytes: &[u8], side: u32) -> Option<RgbaImage> {
         let k = |v: u8| ((v as u32 * *a as u32 + 127) / 255) as u8;
         (*r, *g, *b) = (k(*r), k(*g), k(*b));
     }
-    let high = (img.height() * side / img.width().max(1)).max(1);
-    Some(image::imageops::resize(&img, side, high, image::imageops::FilterType::Triangle))
+    let scale = (img.width() as f32 / wide as f32).min(img.height() as f32 / high as f32).min(1.);
+    let to = |v: u32| ((v as f32 * scale).round() as u32).max(1);
+    Some((image::imageops::resize(&img, to(wide), to(high), image::imageops::FilterType::Triangle), scale))
 }
 
-/// `src` (premultiplied) turned about its middle and faded, as the straight alpha GPUI takes.
-fn turned(src: &RgbaImage, turn: i16, fade: u8) -> RgbaImage {
+/// `src` (premultiplied) turned about its middle, tinted and faded, as the straight alpha GPUI
+/// takes. A square one keeps its size, as what it shows is round; any other gets room to turn.
+fn turned(src: &RgbaImage, turn: i16, tint: [u8; 3], strength: u8) -> RgbaImage {
     let (w, h) = src.dimensions();
-    let fade = fade as f32 / OPAQUE as f32;
+    let fade = strength as f32 / FULL as f32;
+    let tint = tint.map(f32::from);
     let straight = |p: [f32; 4]| {
         let a = p[3];
         if a < 0.5 {
             return Rgba([0; 4]);
         }
-        let k = |v: f32| (v * 255. / a).round().clamp(0., 255.) as u8;
-        Rgba([k(p[0]), k(p[1]), k(p[2]), (a * fade).round() as u8])
+        let k = |i: usize| (p[i] * tint[i] / a).round().clamp(0., 255.) as u8;
+        Rgba([k(0), k(1), k(2), (a * fade).round() as u8])
     };
     if turn == 0 {
         return RgbaImage::from_fn(w, h, |x, y| straight(src.get_pixel(x, y).0.map(f32::from)));
     }
+    let (wide, high) = if w == h {
+        (w, h)
+    } else {
+        let side = (w as f32).hypot(h as f32).ceil() as u32;
+        (side, side)
+    };
     let (sin, cos) = (turn as f32).to_radians().sin_cos();
     let (mx, my) = (w as f32 / 2., h as f32 / 2.);
     let at = |x: i32, y: i32| -> [f32; 4] {
         if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 { [0.; 4] } else { src.get_pixel(x as u32, y as u32).0.map(f32::from) }
     };
-    RgbaImage::from_fn(w, h, |x, y| {
-        let (dx, dy) = (x as f32 + 0.5 - mx, y as f32 + 0.5 - my);
+    RgbaImage::from_fn(wide, high, |x, y| {
+        let (dx, dy) = (x as f32 + 0.5 - wide as f32 / 2., y as f32 + 0.5 - high as f32 / 2.);
         let (sx, sy) = (dx * cos + dy * sin + mx - 0.5, dy * cos - dx * sin + my - 0.5);
+        if sx < -1. || sy < -1. || sx > w as f32 || sy > h as f32 {
+            return Rgba([0; 4]);
+        }
         let (x0, y0) = (sx.floor(), sy.floor());
         let (fx, fy) = (sx - x0, sy - y0);
         let (x0, y0) = (x0 as i32, y0 as i32);
@@ -374,6 +537,10 @@ mod tests {
         out.into_inner()
     }
 
+    fn ask(art: u16, side: u16, turn: i16) -> Ask {
+        Ask { art, wide: side, high: side, turn, tint: PLAIN, strength: FULL }
+    }
+
     #[test]
     fn a_pack_cannot_reach_outside_its_folder() {
         let dir = Path::new("pets");
@@ -392,49 +559,69 @@ mod tests {
             r#"{"name":"Dot","cell":8,"frames":"{look}_{heading}_{phase}.png","looks":{"calm":"a"},"headings":1,"phases":1}"#,
         )
         .unwrap();
-        let mut pack = load(&dir).unwrap();
-        assert_eq!((pack.body(0, 0, 0), pack.body(1, 5, 7), pack.body(2, 0, 0)), (0, 0, 0));
-        assert!(pack.muzzle.is_empty() && pack.strips.explosion.is_empty());
-        assert!(pack.art.get(0, 16, 30, 3).is_some() && pack.art.get(7, 16, 0, OPAQUE).is_none());
+        let pack = load(&dir).unwrap();
+        assert_eq!((pack.bodies.len(), pack.bodies[0].name.as_str(), pack.bodies[0].traits.weapon), (1, "Dot", Weapon::None));
+        let mut skin = skin(0, &pack.order(0).unwrap()).unwrap();
+        assert_eq!((skin.picture(0, 0, 0), skin.picture(1, 5, 7), skin.picture(2, 0, 0)), (0, 0, 0));
+        assert!(pack.bodies[0].muzzle.is_empty() && pack.strips.explosion.is_empty() && pack.order(1).is_none());
+        assert!(skin.art.get(ask(0, 16, 30)).is_some() && skin.art.get(ask(7, 16, 0)).is_none());
         assert_eq!(list(dir.parent().unwrap()).iter().filter(|(n, _)| dir.ends_with(n)).count(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
-    fn light_comes_one_picture_a_heading() {
-        let dir = tempfile_dir("lights");
-        for name in ["a_0_0", "a_1_0", "l0", "l1", "s"] {
-            std::fs::write(dir.join(format!("{name}.png")), png(8, |_, _| [255, 200, 90, 128])).unwrap();
-        }
+    fn a_body_takes_what_it_leaves_out_from_the_pack() {
+        let dir = tempfile_dir("bodies");
+        std::fs::write(dir.join("hey.wav"), b"RIFF").unwrap();
         std::fs::write(
             dir.join(MANIFEST),
-            r#"{"name":"Lamp","cell":8,"frames":"{look}_{heading}_{phase}.png","looks":{"calm":"a"},"headings":2,"phases":1,
-                "effects":{"light":"l{heading}.png","light_size":24,"searchlight":"s.png"}}"#,
+            r#"{"name":"Two","cell":8,"looks":{"calm":"a"},"headings":1,"phases":1,"eye":[[4,2]],"muzzle":[[4,6]],
+                "sounds":{"lock":{"files":["hey.wav"]}},
+                "bodies":[{"key":"one","frames":"one/{look}.png"},
+                          {"key":"two","name":"Other","frames":"two/{look}.png","muzzle":[],"weapon":"arc","ally":true,
+                           "lamps":[[[1,2,0,1,1,1]]],"sounds":{"lock":{"files":[]}}}]}"#,
         )
         .unwrap();
         let pack = load(&dir).unwrap();
-        assert_eq!((pack.strips.light.len(), pack.strips.lamps.len()), (2, 0));
-        assert!(pack.strips.searchlight.is_some() && pack.light_wide == 3.);
+        let (one, two) = (&pack.bodies[0], &pack.bodies[1]);
+        assert_eq!((one.name.as_str(), one.traits.weapon, one.muzzle[0]), ("Two", Weapon::Gun, [4., 6.]));
+        assert_eq!((two.name.as_str(), two.traits.weapon, two.muzzle[0]), ("Other", Weapon::Arc, [4., 2.]));
+        assert!(two.traits.ally && two.lamps[0].len() == 1 && one.lamps.is_empty());
+        let clips = pack.clips.as_ref().unwrap();
+        assert_eq!((clips[&(None, Cue::Lock)].0.len(), clips[&(Some(1), Cue::Lock)].0.len()), (1, 0));
+        // Its pictures are missing: only that body can't be shown.
+        assert!(skin(0, &pack.order(0).unwrap()).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn turning_moves_pixels_clockwise_and_keeps_edge_colour() {
         // White, with its right edge the only opaque part.
-        let src = at_size(&png(32, |x, _| [255, 255, 255, if x >= 24 { 255 } else { 0 }]), 32).unwrap();
-        let out = turned(&src, 90, OPAQUE);
+        let (src, _) = at_size(&png(32, |x, _| [255, 255, 255, if x >= 24 { 255 } else { 0 }]), 32, 32).unwrap();
+        let out = turned(&src, 90, PLAIN, FULL);
         assert!(out.get_pixel(16, 28).0[3] > 250 && out.get_pixel(28, 16).0[3] < 5);
         assert!(out.pixels().filter(|p| p.0[3] > 0).all(|p| p.0[0] > 250));
-        assert_eq!(turned(&src, 0, OPAQUE / 2).get_pixel(30, 5).0[3], 128);
+        assert_eq!(turned(&src, 0, [255, 51, 0], FULL / 2).get_pixel(30, 5).0, [255, 51, 0, 128]);
+    }
+
+    #[test]
+    fn a_long_picture_gets_room_to_turn_and_none_grows() {
+        let mut art = Art { files: vec![png(64, |_, _| [255; 4])], ..Default::default() };
+        let long = art.get(Ask { wide: 10, high: 60, ..ask(0, 0, 90) }).unwrap();
+        assert_eq!((long.wide, long.high, long.scale), (61, 61, 1.));
+        let big = art.get(ask(0, 128, 0)).unwrap();
+        assert_eq!((big.wide, big.high, big.scale), (64, 64, 0.5));
     }
 
     #[test]
     fn only_the_latest_pictures_are_kept() {
         let mut art = Art { files: vec![png(8, |_, _| [1, 2, 3, 255])], ..Default::default() };
         for turn in 0..300 {
-            art.get(0, 8, turn, OPAQUE).unwrap();
+            art.get(ask(0, 8, turn)).unwrap();
         }
         assert_eq!(art.ready.len(), KEPT);
+        art.resized();
+        assert!(art.ready.is_empty() && art.sized.is_empty());
     }
 
     fn tempfile_dir(name: &str) -> PathBuf {
