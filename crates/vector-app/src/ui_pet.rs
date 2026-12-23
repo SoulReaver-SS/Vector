@@ -15,14 +15,14 @@ type Row = (MenuItem, MenuAct);
 
 impl VectorApp {
     /// The pet's layer, a view of its own: its frames leave every other pane in place.
-    pub(super) fn pet_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn pet_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !pet::on() || !matches!(self.screen, Screen::Main) {
             self.pet = None;
             return None;
         }
         let app = cx.entity().downgrade();
         let hush = self.call.live() || self.voice.session.is_some();
-        let pet = self.pet.get_or_insert_with(|| cx.new(|cx| Pet::new(app, cx))).clone();
+        let pet = self.pet.get_or_insert_with(|| cx.new(|cx| Pet::new(app, window, cx))).clone();
         pet.update(cx, |p, _| p.hush = hush);
         let layer = AnyView::from(pet).cached(StyleRefinement::default().size_full());
         Some(deferred(div().absolute().inset_0().child(layer)).with_priority(LAYER).into_any_element())

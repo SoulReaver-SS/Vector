@@ -8911,7 +8911,7 @@ impl VectorApp {
         let perm = self.perm_prompt_view(window, cx);
         let publish = self.publish_view(window, cx);
         #[cfg(not(any(target_family = "wasm", target_os = "android")))]
-        let pet = self.pet_view(cx);
+        let pet = self.pet_view(window, cx);
         #[cfg(any(target_family = "wasm", target_os = "android"))]
         let pet: Option<gpui::AnyElement> = None;
         let root = div()

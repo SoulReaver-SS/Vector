@@ -169,7 +169,7 @@ pub struct Pet {
 }
 
 impl Pet {
-    pub fn new(app: WeakEntity<VectorApp>, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: WeakEntity<VectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // device-clock: only seeds its wandering, never compared with a time.
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let mut pet = Self {
@@ -195,6 +195,8 @@ impl Pet {
             wake: None,
         };
         pet.load(cx);
+        // Minimized, it is never drawn, and what was playing would go on.
+        cx.observe_window_activation(window, |pet, window, _| pet.keep_sound(window)).detach();
         pet
     }
 
