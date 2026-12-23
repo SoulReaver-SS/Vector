@@ -770,7 +770,9 @@ impl Render for Pet {
                 .on_key_down(cx.listener(|p, e: &KeyDownEvent, _, cx| p.key(e, cx)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|p, _: &MouseDownEvent, _, cx| {
+                    cx.listener(|p, _: &MouseDownEvent, window, cx| {
+                        // A click elsewhere took the keys from it.
+                        window.focus(&p.focus, cx);
                         if let Some(l) = &mut p.loaded {
                             l.sim.stop_needle();
                         }
