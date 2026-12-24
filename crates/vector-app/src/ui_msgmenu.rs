@@ -99,7 +99,10 @@ impl VectorApp {
                 rows.push((kit::MenuItem::new(t::msg_react(), "smile-face"), act(MsgAct::Act(timeline::Act::React))));
             }
             rows.push((kit::MenuItem::new(t::msg_reply(), "reply"), act(MsgAct::Act(timeline::Act::Reply))));
-            if self.pins.channel == chat.as_ref() && self.pins.can_pin && !self.pins.sealed {
+            if timeline::can_thread(&self.forum.rows_ctx, &self.store.borrow(), &chat, &m) {
+                rows.push((kit::MenuItem::new(t::thread_reply(), "chat-bubble"), act(MsgAct::Act(timeline::Act::Thread))));
+            }
+            if self.can_pin_here(&chat) {
                 rows.push(if self.pins.pinned(&id) {
                     (kit::MenuItem::new(t::msg_unpin(), "x"), act(MsgAct::Pin(false)))
                 } else {

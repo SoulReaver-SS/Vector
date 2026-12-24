@@ -289,6 +289,8 @@ pub struct VectorApp {
     send_long: bool,
     /// The open chat's Self-Destruct Timer, in seconds.
     self_destruct: Option<u64>,
+    /// When the open DM's shared timer was last changed, in ms.
+    self_destruct_since: Option<u64>,
     wallpaper: crate::wallpaper::Wallpaper,
     /// `showProcessingOverlay`: a blocking card while this runs.
     processing: Option<SharedString>,
@@ -583,6 +585,7 @@ pub(super) enum BotTarget {
 #[derive(Clone)]
 /// What a context menu row does.
 enum MenuAct {
+    Threads,
     FoldRail,
     #[cfg(not(any(target_family = "wasm", target_os = "android")))]
     Pet(crate::pet::Act),
@@ -1390,6 +1393,7 @@ impl VectorApp {
             send_held: None,
             send_long: false,
             self_destruct: None,
+            self_destruct_since: None,
             wallpaper: Default::default(),
             processing: None,
             chat_box: Rc::default(),
@@ -2726,11 +2730,22 @@ impl VectorApp {
                 self.ask(popup, PopupAct::RemoveWallpaper(chat), window, cx);
             }
             MenuAct::SetSelfDestruct(chat, secs) => {
-                if self.live && vector_core::self_destruct::set_chat_duration_secs(&chat, secs).is_err() {
+                // A DM's timer is both people's; a Channel's is this account's own.
+                let shared = self.live && chat.starts_with("npub1");
+                if self.live && !shared && vector_core::self_destruct::set_chat_duration_secs(&chat, secs).is_err() {
                     return;
                 }
                 if self.open.as_deref() == Some(chat.as_str()) {
                     self.self_destruct = secs;
+                }
+                if shared {
+                    let rx = backend::run(async move { vector_core::dm_shared::set_timer(&chat, secs).await });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Err(e)) = rx.await {
+                            this.update(cx, |this, cx| this.notice(&t::self_destruct_share_failed(), e, cx)).ok();
+                        }
+                    })
+                    .detach();
                 }
             }
             MenuAct::CommunityRead(id) => {
@@ -2750,6 +2765,7 @@ impl VectorApp {
                 }
             }
             MenuAct::ChatUnread(id) => self.chat_mark_unread(id, cx),
+            MenuAct::Threads => self.open_threads(cx),
             MenuAct::ChatPin(id, pin) => self.chat_pin(id, pin, cx),
             MenuAct::ChatArchive(id, archive) => self.chat_archive(id, archive, cx),
             MenuAct::ChatBlock(npub) => {
@@ -4653,6 +4669,11 @@ impl VectorApp {
                     self.pins_refresh(cx);
                 }
             }
+            "dm_pins_updated" => {
+                if payload.get("chat_id").and_then(Value::as_str) == Some(self.pins.channel.as_str()) {
+                    self.pins_refresh(cx);
+                }
+            }
             "start_layout_updated" => {
                 if let Ok(layout) = serde_json::from_value::<vector_core::rail_layout::RailLayout>(payload.clone()) {
                     if let Some(k) = self.kept_start.as_mut() {
@@ -4674,7 +4695,10 @@ impl VectorApp {
                     .filter(|a| a.testing)
                 {
                     a.level = payload.get("mic").and_then(Value::as_f64).unwrap_or(0.) as f32;
-                    crate::pane::notify(&self.panes.settings, cx);
+                    // The event only wakes the meter, which reads the engine every frame.
+                    if window.is_window_active() && !gpui::animations_asleep() {
+                        self.arm_glows(window, cx);
+                    }
                 }
                 self.scoped = true;
             }
@@ -4704,10 +4728,7 @@ impl VectorApp {
             "call_level" => {
                 self.call.apply_level(&payload);
                 self.sync_call_meter();
-                // The glow and the panel's meter follow the level live; only Settings draws it.
-                if self.settings.as_ref().is_some_and(|s| s.audio.is_some()) {
-                    crate::pane::notify(&self.panes.chrome, cx);
-                }
+                // The glow and the meters follow the level live: nothing redraws for it.
                 if window.is_window_active() && !gpui::animations_asleep() {
                     self.arm_glows(window, cx);
                 }
@@ -4898,6 +4919,14 @@ impl VectorApp {
                 }
                 self.sweep_wallpapers(cx);
             }
+            "dm_timer_changed" => {
+                let secs = payload.get("secs").and_then(Value::as_u64).filter(|s| *s > 0);
+                if self.open.as_deref() == payload.get("chat_id").and_then(Value::as_str) {
+                    self.self_destruct = secs;
+                    self.self_destruct_since = self.open.as_deref().and_then(vector_core::dm_shared::timer_changed_at);
+                    cx.notify();
+                }
+            }
             "wallpaper_upload_progress" => {
                 if self.wallpaper.busy {
                     let pct = payload.get("progress").and_then(Value::as_f64).unwrap_or(0.).clamp(0., 100.).round();
@@ -4939,6 +4968,9 @@ impl VectorApp {
                 if self.open.as_deref() == Some(chat_id.as_str()) {
                     self.refresh_rows(false);
                 }
+                if self.dm_pin_shown(&chat_id, &id) {
+                    self.pins_refresh(cx);
+                }
                 if payload.get("reason").and_then(Value::as_str) == Some("cancelled") {
                     self.show_toast(&t::upload_cancelled(), cx);
                 }
@@ -4962,7 +4994,8 @@ impl VectorApp {
                 let below = name == "message_new"
                     && !msg.mine
                     && self.open.as_deref() == Some(chat_id.as_str())
-                    && (self.gap.is_some() || !self.timeline.is_following_tail());
+                    && (self.gap.is_some() || !self.timeline.is_following_tail())
+                    && !(msg.thread.is_some() && self.threads_apart(&chat_id));
                 if below {
                     self.unread_below += 1;
                 }
@@ -5023,6 +5056,9 @@ impl VectorApp {
                 }
                 if threaded {
                     self.forum_message(&chat_id, cx);
+                }
+                if self.dm_pin_shown(&chat_id, &changed) {
+                    self.pins_refresh(cx);
                 }
             }
             "marketplace_install_progress" | "marketplace_apps_updated" => self.nexus_event(name, &payload, cx),
@@ -5235,6 +5271,9 @@ impl VectorApp {
                     media.started.remove(k);
                     media.paused.remove(k);
                 }
+                if cancelled {
+                    media.auto_stopped(&matched);
+                }
                 if let Some(at) = payload.get("partial").and_then(|p| serde_json::from_value::<(u64, Option<u64>)>(p.clone()).ok()) {
                     media.paused.insert(matched.clone(), at);
                 }
@@ -5284,8 +5323,10 @@ impl VectorApp {
             self.translate_auto_due = true;
             return self.rows.len();
         }
-        if self.forum.rows_ctx.tree.is_some() {
-            Rc::make_mut(&mut self.forum.rows_ctx).tree = None;
+        if self.forum.rows_ctx.tree.is_some() || self.forum.rows_ctx.root.is_some() {
+            let ctx = Rc::make_mut(&mut self.forum.rows_ctx);
+            ctx.tree = None;
+            ctx.root = None;
         }
         let names = self.command_names();
         let store = self.store.borrow();
@@ -5300,7 +5341,7 @@ impl VectorApp {
             .open
             .as_ref()
             .and_then(|id| store.chat(id))
-            .map(|c| data::timeline(c, store.system.get(&c.id).map_or(&[][..], Vec::as_slice), self.history_done.contains(&c.id), store.now_ms(), self.read_anchor.as_ref(), names.as_deref(), &|m| store.hidden(c, m) == Some(data::Hidden::Blocked), &|m| store.revealed_as(c, m).is_some()))
+            .map(|c| data::timeline(c, store.system.get(&c.id).map_or(&[][..], Vec::as_slice), self.history_done.contains(&c.id), store.now_ms(), self.read_anchor.as_ref(), names.as_deref(), &|m| store.hidden(c, m) == Some(data::Hidden::Blocked), &|m| store.revealed_as(c, m).is_some(), store.community_of(&c.id).and_then(|com| com.channel(&c.id)).is_some_and(|ch| ch.threads_apart())))
             .unwrap_or_default();
         let gap = self.gap_index(&store);
         if let Some(g) = gap {
@@ -5573,6 +5614,15 @@ impl VectorApp {
             // Fixtures: VECTOR_SELF_DESTRUCT=<secs> sets every chat's timer.
             std::env::var("VECTOR_SELF_DESTRUCT").ok().and_then(|v| v.parse().ok())
         };
+        self.self_destruct_since = if self.live {
+            vector_core::dm_shared::timer_changed_at(&id)
+        } else {
+            self.self_destruct.map(|_| 0)
+        };
+        if self.live && id.starts_with("npub1") {
+            let chat = id.to_string();
+            drop(backend::run(vector_core::db::scoped(async move { vector_core::dm_shared::release_held(&chat).await })));
+        }
         // Fixtures: VECTOR_WALLPAPER_EDIT=<media path> stages that picture on the chat opened.
         if let Some(pick) = std::env::var("VECTOR_WALLPAPER_EDIT").ok().filter(|_| !self.live) {
             let path = self.store.borrow().media_root.join(pick);
@@ -6179,7 +6229,7 @@ impl VectorApp {
         let state: Vec<_> = m
             .attachments
             .iter()
-            .map(|a| serde_json::json!({ "id": a.id, "started": media.started.contains(&a.id), "auto_fired": media.auto_fired.contains(&a.id), "transfer": media.transfers.contains_key(&a.id), "failed": media.failed.get(&a.id) }))
+            .map(|a| serde_json::json!({ "id": a.id, "started": media.started.contains(&a.id), "auto_fired": media.auto_tries.contains_key(&a.id), "transfer": media.transfers.contains_key(&a.id), "failed": media.failed.get(&a.id) }))
             .collect();
         serde_json::json!({ "message": m, "ui": state })
     }
@@ -6242,10 +6292,17 @@ impl VectorApp {
             if store.community_of(&chat).is_some_and(|c| c.dissolved) {
                 return;
             }
+            // Only the messages on screen: the open thread's, or the channel's own.
+            let thread = self.forum.post.as_deref();
+            let apart = store.community_of(&chat).and_then(|c| c.channel(&chat)).is_some_and(|ch| ch.threads_apart());
             store.chat(&chat).and_then(|c| {
                 c.messages
                     .iter()
                     .rev()
+                    .filter(|m| match thread {
+                        Some(post) => m.thread.as_deref() == Some(post) || m.id == post,
+                        None => !apart || m.thread.is_none(),
+                    })
                     .find(|m| m.mine && !m.pending && !m.failed)
                     .filter(|m| {
                         !m.content.is_empty()
@@ -6407,6 +6464,7 @@ impl VectorApp {
                 } else {
                     self.media.borrow_mut().started.remove(&att);
                 }
+                self.media.borrow_mut().auto_stopped(&att);
                 cx.notify();
             }
             Act::RevealMedia(att) => {
@@ -6990,6 +7048,9 @@ impl VectorApp {
         auto: bool,
         cx: &mut Context<Self>,
     ) {
+        if auto {
+            self.media.borrow_mut().auto_taken(&att_id);
+        }
         // A tap on a streamable clip plays it from its host.
         if !auto
             && let Some(att) = self.message(&msg_id).and_then(|m| m.attachments.into_iter().find(|a| a.id == att_id))
@@ -7025,7 +7086,9 @@ impl VectorApp {
             auto,
         ));
         cx.spawn(async move |this, cx| {
-            let _ = rx.await;
+            if rx.await.is_err() {
+                vector_core::log_net_fail!("attachment {att_id}: the download ended without finishing");
+            }
             this.update(cx, |this, cx| {
                 this.media.borrow_mut().started.remove(&att_id);
                 cx.notify();
@@ -11643,8 +11706,9 @@ impl VectorApp {
                     .child(if notes { t::chat_notes().to_string() } else { store.name(&id) }),
             );
         let menu = !notes || store.chat(&id).is_some();
+        let pins = self.pins.button(&id).map(|_| self.pins_on(cx));
         // The header's grid: centred while the name fits, else it takes the room up to the buttons.
-        let actions_w = 40. * ((!notes) as u8 + menu as u8) as f32 + 10.;
+        let actions_w = 40. * ((!notes) as u8 + menu as u8 + pins.is_some() as u8) as f32 + 10.;
         div()
             .h(px(61.))
             .flex_shrink_0()
@@ -11729,6 +11793,7 @@ impl VectorApp {
                         )
                     })
                     .when(!self.is_slim, |d| d.child(crate::search::button(cx.listener(|app, _, window, cx| app.open_search(true, window, cx)))))
+                    .children(pins.map(crate::pins::button))
                     .when(menu, |d| d.child({
                         let probe = self.chat_menu_btn.clone();
                         let chat = id.to_string();
@@ -12020,6 +12085,24 @@ impl VectorApp {
         store.community_of(chat)?.channel(chat)?.timer
     }
 
+    /// Above the composer while their newest message ignores the DM's timer.
+    fn unshared_timer_note(&self, id: &str) -> Option<gpui::Div> {
+        let (secs, since) = (self.self_destruct?, self.self_destruct_since?);
+        let store = self.store.borrow();
+        let chat = store.chat(id).filter(|c| c.chat_type == vector_core::ChatType::DirectMessage)?;
+        let theirs = chat.messages.iter().rev().find(|m| !m.mine)?;
+        vector_core::dm_shared::outlives_timer(secs, since, theirs.at, theirs.expiration).then(|| {
+            div()
+                .flex_shrink_0()
+                .px(px(16.))
+                .py(px(4.))
+                .text_size(px(12.))
+                .text_center()
+                .text_color(white_a(0.55))
+                .child(t::self_destruct_unshared(&*store.name(id)))
+        })
+    }
+
     /// The timer picker, from a right-click or a long press on Send.
     fn open_send_timer(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.open.clone() else { return };
@@ -12049,6 +12132,10 @@ impl VectorApp {
             });
         }
         let forum = self.store.borrow().community_of(&chat).and_then(|c| c.channel(&chat)).is_some_and(|ch| ch.is_forum());
+        if self.threads_apart(&chat) {
+            items.push(kit::MenuItem::new(t::thread_list(), "chat-bubble"));
+            acts.push(MenuAct::Threads);
+        }
         if forum {
             let chatty = self.forum.chat_view.contains(&chat);
             items.push(if chatty { kit::MenuItem::new(t::forum_view_feed(), "list") } else { kit::MenuItem::new(t::forum_view_chat(), "chats") });
@@ -12136,6 +12223,10 @@ impl VectorApp {
                 let shown = window.is_window_active() || cfg!(feature = "devctl") && std::env::var_os("VECTOR_GLOW_UNFOCUSED").is_some();
                 let mut lit = channel.is_some_and(|ch| app.voice.tick_glow(&ch, &me, app.live));
                 lit |= app.call.tick_glow(app.live);
+                let now = web_time::Instant::now();
+                if let Some(a) = app.settings.as_mut().filter(|s| s.cat == "audio").and_then(|s| s.audio.as_mut()) {
+                    lit |= a.tick_meter(app.live, now);
+                }
                 window.present_live();
                 if lit && shown && !gpui::animations_asleep() {
                     app.arm_glows(window, cx);
@@ -12796,6 +12887,8 @@ impl VectorApp {
                         (first, run, shown).hash(&mut h);
                         id.map(|id| ctx.translations.rev(id)).hash(&mut h);
                         id.map(|id| ctx.forum.counts.get(id)).hash(&mut h);
+                        id.map(|id| ctx.forum.threads.get(id).map(|p| (p.comments, p.last_at, p.unread && p.joined, &p.participants))).hash(&mut h);
+                        ctx.forum.root.hash(&mut h);
                         let comment = id.and_then(|id| forum_row_key(ctx, id, id));
                         comment.as_ref().map(|(n, _)| n).hash(&mut h);
                         if let Some(m) = chat.messages.get(*index) {
@@ -13098,6 +13191,8 @@ impl VectorApp {
         let forum_mode = self.forum_mode();
         let on_forum = self.on_forum_act(cx);
         let post_bar = match (&forum_mode, channel) {
+            (Some(forum_ops::Mode::Post(_)), Some(ch)) if ch.threads_apart() => Some(crate::forum::thread_bar(t::thread_title().into(), &ch.name, self.is_slim, &on_forum)),
+            (Some(forum_ops::Mode::Feed), Some(ch)) if ch.threads_apart() => Some(crate::forum::thread_bar(t::thread_list().into(), &ch.name, self.is_slim, &on_forum)),
             (Some(forum_ops::Mode::Post(post)), Some(ch)) => {
                 let entry = self.forum.feeds.get(ch.channel_id.as_str()).and_then(|f| f.posts.iter().find(|p| p.id == *post));
                 let held = store.chat(&id).and_then(|c| c.messages.iter().find(|m| m.id == *post));
@@ -13293,6 +13388,7 @@ impl VectorApp {
             )
             .children(preview_bar)
             .children(forum_edit)
+            .children(self.unshared_timer_note(&id))
             .children((!hide_composer).then(|| composer(
                 self.input.clone(),
                 reply_shown.as_ref().unwrap_or(&self.mode),
@@ -15423,6 +15519,7 @@ impl VectorApp {
             Act::DropCategory(moved, target, before) => self.drop_category(moved, target, before, cx),
             Act::Search => self.open_search(true, window, cx),
             Act::Find(act) => self.on_pane_find(act, window, cx),
+            Act::Threads => self.open_threads(cx),
             Act::ChatMenu => {
                 if let Some(chat) = self.open.clone() {
                     self.open_chat_menu(chat.to_string(), cx);
@@ -21965,6 +22062,8 @@ impl VectorApp {
                     testing: false,
                     level: 0.,
                     call: self.call.live_mic(),
+                    meter: Default::default(),
+                    meter_at: None,
                 });
             }
             return;
@@ -21994,6 +22093,8 @@ impl VectorApp {
                         testing,
                         level: 0.,
                         call: this.call.live_mic(),
+                        meter: s.audio.as_ref().map(|a| a.meter.clone()).unwrap_or_default(),
+                        meter_at: None,
                     });
                     cx.notify();
                 }
@@ -22546,6 +22647,7 @@ impl VectorApp {
         if a.testing {
             a.testing = false;
             a.level = 0.;
+            a.meter.set(0.);
             backend::mic::test_stop();
             return;
         }
@@ -23510,6 +23612,10 @@ impl VectorApp {
             Act::PerfHandoff => {
                 let note = crate::handoff::step();
                 self.show_toast(&note, cx);
+                crate::pane::notify(&self.panes.settings, cx);
+            }
+            Act::PerfSteady => {
+                crate::handoff::step_steady();
                 crate::pane::notify(&self.panes.settings, cx);
             }
             Act::CopyLogs => self.copy_logs(cx),
