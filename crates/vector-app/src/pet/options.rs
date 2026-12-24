@@ -34,7 +34,7 @@ pub struct Options {
     pub holes: bool,
     /// It smokes when it is close to breaking down.
     pub smoke: bool,
-    /// How large the game's gauge is: 0 to 2.
+    /// How large either game is: 0 to 2.
     pub gauge: u8,
     /// The key of the one body it keeps.
     pub only: Option<String>,
@@ -84,7 +84,8 @@ impl Options {
         }
         (o.lamps, o.reach, o.gauge, o.away) = (o.lamps.min(3), o.reach.min(2), o.gauge.min(2), o.away.min(2));
         o.habits.countdown = o.habits.countdown.min(120);
-        (o.habits.berth, o.habits.restless) = (o.habits.berth.min(2), o.habits.restless.min(2));
+        let h = &mut o.habits;
+        (h.berth, h.restless, h.kind, h.flow, h.alarm) = (h.berth.min(2), h.restless.min(2), h.kind.min(2), h.flow.min(2), h.alarm.min(2));
         o
     }
 

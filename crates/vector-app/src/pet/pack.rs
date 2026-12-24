@@ -11,6 +11,7 @@ use gpui::RenderImage;
 use image::{Rgba, RgbaImage};
 use serde::Deserialize;
 
+use super::pipe_art::Pipes;
 use super::sim::{Traits, Weapon};
 use super::sound::{Clips, Cue};
 
@@ -20,7 +21,7 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_FILES: usize = 2000;
 const MAX_TOTAL: usize = 96 * 1024 * 1024;
 const MAX_BODIES: usize = 32;
-const MAX_SIDE: u32 = 1024;
+const MAX_SIDE: u32 = 2048;
 /// Ready pictures kept: a few turns of the rotor at every nearby tilt, and a fight's effects.
 const KEPT: usize = 240;
 /// The steps a picture's strength goes in.
@@ -116,6 +117,8 @@ struct Manifest {
     spin: f32,
     #[serde(default)]
     effects: Effects,
+    #[serde(default)]
+    pipes: Option<Pipes>,
     /// The pack's own answer to everything a body can say.
     #[serde(flatten)]
     own: Form,
@@ -171,7 +174,7 @@ pub struct Body {
 }
 
 pub struct Pack {
-    dir: PathBuf,
+    pub dir: PathBuf,
     pub size: f32,
     pub cell: f32,
     pub headings: usize,
@@ -180,6 +183,8 @@ pub struct Pack {
     /// At least one.
     pub bodies: Vec<Body>,
     pub strips: Arc<Strips>,
+    /// With a board at least, when it has the game.
+    pub pipes: Option<Arc<Pipes>>,
     /// The effects' pictures.
     pub art: Art,
     pub clips: Option<Clips>,
@@ -249,18 +254,18 @@ fn inside(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if plain { Ok(dir.join(rel)) } else { Err(format!("{name:?} is not a path in the pack")) } // i18n-exempt: logged only
 }
 
-struct Reader<'a> {
+pub struct Reader<'a> {
     dir: &'a Path,
     files: usize,
     total: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(dir: &'a Path) -> Self {
+    pub fn new(dir: &'a Path) -> Self {
         Self { dir, files: 0, total: 0 }
     }
 
-    fn read(&mut self, name: &str) -> Result<Vec<u8>, String> {
+    pub fn read(&mut self, name: &str) -> Result<Vec<u8>, String> {
         let path = inside(self.dir, name)?;
         let len = std::fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?.len();
         self.files += 1;
@@ -271,10 +276,8 @@ impl<'a> Reader<'a> {
         std::fs::read(&path).map_err(|e| format!("{name}: {e}"))
     }
 
-    fn picture(&mut self, art: &mut Art, name: &str) -> Result<u16, String> {
-        let bytes = self.read(name)?;
-        art.files.push(bytes);
-        Ok((art.files.len() - 1) as u16)
+    pub fn picture(&mut self, art: &mut Art, name: &str) -> Result<u16, String> {
+        Ok(art.push(self.read(name)?))
     }
 
     fn maybe(&mut self, art: &mut Art, name: &Option<String>) -> Result<Option<u16>, String> {
@@ -363,6 +366,16 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
             looks,
         });
     }
+    let mut pipes = m.pipes;
+    if let Some(p) = &mut pipes {
+        p.boards.retain(|b| {
+            let sound = b.sound();
+            if !sound {
+                log::warn!("pet: no board can be laid by {:?}", b.name);
+            }
+            sound
+        });
+    }
     Ok(Pack {
         dir: dir.to_path_buf(),
         size: m.size.clamp(24., 600.),
@@ -372,6 +385,7 @@ pub fn load(dir: &Path) -> Result<Pack, String> {
         spin: m.spin.clamp(0., 120.),
         bodies,
         strips: Arc::new(strips),
+        pipes: pipes.filter(|p| !p.boards.is_empty()).map(Arc::new),
         art,
         clips: Some(clips),
     })
@@ -417,6 +431,11 @@ pub struct Art {
 }
 
 impl Art {
+    pub fn push(&mut self, file: Vec<u8>) -> u16 {
+        self.files.push(file);
+        (self.files.len() - 1) as u16
+    }
+
     /// Forget what was made for another drawn size.
     pub fn resized(&mut self) {
         self.sized.clear();
@@ -462,19 +481,30 @@ impl Art {
     }
 }
 
-/// Decodes `bytes` to `wide` by `high` pixels, or as near as they reach, premultiplied; and how
-/// much of what was asked that is.
-fn at_size(bytes: &[u8], wide: u32, high: u32) -> Option<(RgbaImage, f32)> {
+/// The picture in a file, unless it is larger than any should be.
+pub fn picture(bytes: &[u8]) -> Option<RgbaImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
     reader.limits(limits);
-    let mut img = reader.decode().ok()?.into_rgba8();
+    Some(reader.decode().ok()?.into_rgba8())
+}
+
+/// The same, premultiplied.
+pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {
+    let mut img = picture(bytes)?;
     for Rgba([r, g, b, a]) in img.pixels_mut() {
         let k = |v: u8| ((v as u32 * *a as u32 + 127) / 255) as u8;
         (*r, *g, *b) = (k(*r), k(*g), k(*b));
     }
+    Some(img)
+}
+
+/// Decodes `bytes` to `wide` by `high` pixels, or as near as they reach, premultiplied; and how
+/// much of what was asked that is.
+fn at_size(bytes: &[u8], wide: u32, high: u32) -> Option<(RgbaImage, f32)> {
+    let img = decode(bytes)?;
     let scale = (img.width() as f32 / wide as f32).min(img.height() as f32 / high as f32).min(1.);
     let to = |v: u32| ((v as f32 * scale).round() as u32).max(1);
     Some((image::imageops::resize(&img, to(wide), to(high), image::imageops::FilterType::Triangle), scale))
@@ -482,7 +512,7 @@ fn at_size(bytes: &[u8], wide: u32, high: u32) -> Option<(RgbaImage, f32)> {
 
 /// `src` (premultiplied) turned about its middle, tinted and faded, as the straight alpha GPUI
 /// takes. A square one keeps its size, as what it shows is round; any other gets room to turn.
-fn turned(src: &RgbaImage, turn: i16, tint: [u8; 3], strength: u8) -> RgbaImage {
+pub fn turned(src: &RgbaImage, turn: i16, tint: [u8; 3], strength: u8) -> RgbaImage {
     let (w, h) = src.dimensions();
     let fade = strength as f32 / FULL as f32;
     let tint = tint.map(f32::from);

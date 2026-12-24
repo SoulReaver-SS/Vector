@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::demo::{self, Step};
 use super::edge::{self, Track};
 use super::game::{Game, Stop};
+use super::pipes::{Board, End, Play, Rules, Turn};
 use super::sound::Cue;
 
 pub const HEALTH: u8 = 6;
@@ -22,6 +23,13 @@ const SHOTS_SECS: f32 = 1.3;
 const GLANCE_SECS: f32 = 15.;
 /// A pointer left alone this long is no longer worth a visit.
 const POINTER_SECS: f32 = 90.;
+/// The smallest window a board of pipes can be played in.
+const ROOMY: At = (560., 330.);
+/// How often one called in comes for the pointer, how long it stays at most, and how long what it
+/// did shows once it has left.
+const VISITS: u8 = 2;
+const STAY_SECS: f32 = 45.;
+const TRACES_SECS: f32 = 10.;
 /// How much faster everything goes in the demo.
 const REEL: f32 = 1.8;
 
@@ -111,6 +119,12 @@ pub enum Event {
     Friend,
     /// The game stings: from where its needle is.
     Shock(f32),
+    /// Get the pictures of this one of the pack's boards, then call [`Sim::dealt`].
+    Board(usize),
+    /// The board stings, from the tile the liquid is in.
+    Sting,
+    /// So many more are called in: [`Sim::called`].
+    Call(usize),
 }
 
 /// How often it picks a fight by itself.
@@ -144,6 +158,14 @@ pub struct Habits {
     pub edge_attacks: bool,
     /// Winning it over takes a game.
     pub game: bool,
+    /// Which one, where its pack has both: 0 the needle, 1 the pipes, 2 either.
+    pub kind: u8,
+    /// Which of the pack's boards; any when there is none here.
+    pub board: Option<u8>,
+    /// How fast its liquid flows: 0 to 2.
+    pub flow: u8,
+    /// What an alarm calls in: 0 none, 1 one, 2 as many as the board says.
+    pub alarm: u8,
     /// Even a tough body can be shot down.
     pub frail: bool,
     /// Seconds its lights blink before the demo.
@@ -164,6 +186,10 @@ impl Default for Habits {
             restless: 1,
             edge_attacks: false,
             game: true,
+            kind: 0,
+            board: Some(3),
+            flow: 1,
+            alarm: 1,
             frail: false,
             countdown: 10,
         }
@@ -247,6 +273,14 @@ struct Reel {
     blink: f32,
 }
 
+/// What one called in is here for: it comes for the pointer a few times, then leaves for good.
+#[derive(Default)]
+struct Errand {
+    visits: u8,
+    next: f32,
+    over: bool,
+}
+
 pub struct Sim {
     pub at: At,
     pub v: At,
@@ -264,6 +298,9 @@ pub struct Sim {
     /// Degrees clockwise.
     pub tilt: f32,
     pub game: Option<Game>,
+    pub pipes: Option<Play>,
+    /// Those its pack has.
+    pub boards: Vec<Rules>,
     pub habits: Habits,
     pub rng: Rng,
     pub body: usize,
@@ -314,6 +351,7 @@ pub struct Sim {
     last_shot: f32,
     perch: Perch,
     reel: Option<Reel>,
+    errand: Option<Errand>,
     left: f32,
     events: Vec<Event>,
 }
@@ -333,6 +371,8 @@ impl Sim {
             heading: 0.,
             tilt: 0.,
             game: None,
+            pipes: None,
+            boards: vec![],
             habits,
             rng: Rng::new(seed),
             body: 0,
@@ -375,12 +415,39 @@ impl Sim {
             last_shot: -SHOTS_SECS,
             perch: Perch::default(),
             reel: None,
+            errand: None,
             left: 0.,
             events: vec![],
         };
         s.change_in = s.change_wait();
         s.fetch_next();
         s
+    }
+
+    /// One an alarm calls in, with this body. It can be shot down, but not won over.
+    pub fn called(room: At, side: f32, bodies: Vec<Traits>, body: usize, seed: u64) -> Self {
+        let habits = Habits { temper: Temper::Never, change_every: 0, frail: true, ..Default::default() };
+        let mut s = Self::new(room, side, bodies, vec![body], habits, seed);
+        s.down_for = 0.1;
+        s.errand = Some(Errand { next: 0.5, ..Default::default() });
+        s
+    }
+
+    /// One called in comes for nobody any more.
+    pub fn dismiss(&mut self) {
+        if let Some(e) = &mut self.errand {
+            e.visits = VISITS;
+        }
+    }
+
+    /// One called in has left, and so has all it did here.
+    pub fn gone(&self) -> bool {
+        self.errand.as_ref().is_some_and(|e| e.over) && self.in_mode > TRACES_SECS
+    }
+
+    /// A game is on.
+    pub fn playing(&self) -> bool {
+        self.game.is_some() || self.pipes.is_some()
     }
 
     pub fn resize(&mut self, room: At, side: f32) {
@@ -666,8 +733,11 @@ impl Sim {
         if !self.up() || self.reel.is_some() {
             return;
         }
-        if self.game.is_some() {
+        if self.playing() {
             return self.stop_needle();
+        }
+        if self.errand.is_some() {
+            return self.shoot_at(p);
         }
         if self.clock - self.last_shot < SHOTS_SECS {
             self.shoot_at(p);
@@ -716,12 +786,15 @@ impl Sim {
         self.cue(Cue::Destroyed, 1.);
         self.down_for = if self.reel.is_some() { 2.2 } else { 7. };
         self.go(Mode::Down);
-        self.fetch_next();
+        match &mut self.errand {
+            Some(e) => e.over = true,
+            None => self.fetch_next(),
+        }
     }
 
     /// What a single click asks for: the game, or its end of the deal at once.
     fn win_over(&mut self) {
-        if matches!(self.mode, Mode::Down | Mode::Off) || self.game.is_some() {
+        if matches!(self.mode, Mode::Down | Mode::Off) || self.playing() {
             return;
         }
         if self.traits().ally && !self.ours {
@@ -736,7 +809,7 @@ impl Sim {
 
     /// What its menu does: no game asked for.
     pub fn change_sides(&mut self) {
-        let busy = matches!(self.mode, Mode::Down | Mode::Off) || self.reel.is_some() || self.game.is_some();
+        let busy = matches!(self.mode, Mode::Down | Mode::Off) || self.reel.is_some() || self.playing();
         if !busy && !self.traits().ally {
             self.switch_sides();
         }
@@ -763,9 +836,61 @@ impl Sim {
         if self.attacking() {
             self.end_attack(false);
         }
+        let pipes = match self.habits.kind {
+            0 => false,
+            1 => true,
+            _ => self.rng.chance(0.5),
+        };
+        let roomy = self.room.0 >= ROOMY.0 && self.room.1 >= ROOMY.1;
+        if !(pipes && roomy && self.start_pipes(auto)) {
+            self.start_needle(auto);
+        }
+    }
+
+    /// Lays one of the pack's boards; false when it has none.
+    fn start_pipes(&mut self, auto: bool) -> bool {
+        let many = self.boards.len();
+        let i = match self.habits.board {
+            Some(b) => (b as usize).min(many.saturating_sub(1)),
+            None => self.rng.below(many),
+        };
+        let Some(rules) = self.boards.get(i) else { return false };
+        // Seconds to a tile, so more is slower.
+        let pace = [1.5, 1., 1. / 1.5][self.habits.flow.min(2) as usize];
+        let Some(board) = Board::new(rules, pace, &mut self.rng) else { return false };
+        let alarm = if self.habits.alarm < 2 { rules.alarm.min(self.habits.alarm as usize) } else { rules.alarm };
+        self.pipes = Some(Play::new(board, auto, alarm));
+        self.goal = self.at;
+        self.cue(Cue::PipesOn, 1.);
+        self.events.push(Event::Board(i));
+        true
+    }
+
+    /// The board's pictures are there, and there is room for it at `beside`; or they can't be read.
+    pub fn dealt(&mut self, beside: Option<At>) {
+        let Some(p) = &mut self.pipes else { return };
+        if let Some(at) = beside {
+            p.ready = true;
+            self.goal = at;
+            return self.events.push(Event::Loop(Cue::PipesFlow));
+        }
+        let auto = p.auto;
+        self.quit_game();
+        self.start_needle(auto);
+    }
+
+    fn start_needle(&mut self, auto: bool) {
         self.game = Some(Game::new(self.traits().hard, auto, &mut self.rng));
         self.cue(Cue::GameOn, 1.);
         self.events.push(Event::Loop(Cue::Game));
+    }
+
+    /// The one key either game has: it stops the needle, or lets the liquid rush.
+    pub fn press_on(&mut self) {
+        match &mut self.pipes {
+            Some(p) if p.ready && !p.auto => p.board.rush(),
+            _ => self.stop_needle(),
+        }
     }
 
     pub fn stop_needle(&mut self) {
@@ -790,14 +915,67 @@ impl Sim {
         if self.game.take().is_some() {
             self.events.push(Event::Stop(Cue::Game));
         }
+        if self.pipes.take().is_some() {
+            self.events.push(Event::Stop(Cue::PipesFlow));
+        }
+    }
+
+    fn play_pipes(&mut self) {
+        let k = self.k;
+        let to = self.kept(self.goal, 60. * k);
+        self.steer(to, 300. * k, 140. * k);
+        self.front = self.speed() < 60. * k;
+        let Some(p) = &mut self.pipes else { return };
+        let turn = p.tick(STEP);
+        let alarm = p.alarm;
+        for cue in std::mem::take(&mut p.board.cues) {
+            self.cue(cue, 1.);
+        }
+        match turn {
+            None => {}
+            Some(Turn::Ended) => {
+                self.events.push(Event::Stop(Cue::PipesFlow));
+                self.cue(Cue::PipesStop, 1.);
+            }
+            Some(Turn::Sting(first)) => {
+                self.events.push(Event::Sting);
+                self.cue(Cue::ZapHit, 1.);
+                if first {
+                    self.cue(Cue::Grab, 0.8);
+                }
+            }
+            Some(Turn::Over(end)) => {
+                self.quit_game();
+                match end {
+                    End::Win if !self.ours => self.switch_sides(),
+                    End::Win | End::Short => {}
+                    End::Alarm | End::Spill => {
+                        if end == End::Alarm && alarm > 0 {
+                            self.events.push(Event::Call(alarm));
+                        }
+                        self.come_for_it();
+                    }
+                }
+            }
+        }
+    }
+
+    /// A game was lost: it goes for the pointer, or at least says so.
+    fn come_for_it(&mut self) {
+        if !self.lock_on(Some(Prey::Pointer)) {
+            self.cue(Cue::Lock, 0.85);
+        }
     }
 
     fn play(&mut self) {
-        self.steer(self.at, 0., 1.);
-        self.front = true;
         if matches!(self.mode, Mode::Held | Mode::Thrown | Mode::Down) {
             return self.quit_game();
         }
+        if self.pipes.is_some() {
+            return self.play_pipes();
+        }
+        self.steer(self.at, 0., 1.);
+        self.front = true;
         let Some(g) = &mut self.game else { return };
         match g.tick(STEP, &mut self.rng) {
             Err(None) => {}
@@ -811,9 +989,7 @@ impl Sim {
                     }
                 } else {
                     self.cue(Cue::GameLost, 1.);
-                    if !self.lock_on(Some(Prey::Pointer)) {
-                        self.cue(Cue::Lock, 0.85);
-                    }
+                    self.come_for_it();
                 }
             }
         }
@@ -858,7 +1034,7 @@ impl Sim {
 
     /// Something happened at `p`: fly over and look, unless it is busy or keeping to itself.
     pub fn glance(&mut self, p: At) {
-        let idle = matches!(self.mode, Mode::Patrol | Mode::Hover) && self.game.is_none();
+        let idle = matches!(self.mode, Mode::Patrol | Mode::Hover) && !self.playing();
         if idle && !self.habits.edges && self.reel.is_none() && self.clock >= self.glance_from {
             self.glance_from = self.clock + GLANCE_SECS;
             self.aim = p;
@@ -885,7 +1061,7 @@ impl Sim {
     /// Goes for `want`, or for what its habits allow. Whether it found something.
     fn lock_on(&mut self, want: Option<Prey>) -> bool {
         let t = self.traits();
-        if !self.free() || self.game.is_some() || (t.weapon == Weapon::None && !self.scans) {
+        if !self.free() || self.playing() || (t.weapon == Weapon::None && !self.scans) {
             return false;
         }
         let pointer = self.pointer.filter(|_| !self.ours && !t.ally);
@@ -1153,9 +1329,42 @@ impl Sim {
         }
     }
 
+    /// Flown out of the window.
+    fn outside(&self) -> bool {
+        let far = 110. * self.k;
+        self.at.0 < -far || self.at.1 < -far || self.at.0 > self.room.0 + far
+    }
+
+    /// What one called in does besides flying. True once it is gone.
+    fn run_errand(&mut self) -> bool {
+        let Some(mut e) = self.errand.take() else { return false };
+        let settled = self.calm() || self.mode == Mode::Leave && self.in_mode > 0.8;
+        if self.mode == Mode::Off && (self.outside() || self.in_mode > 8.) {
+            e.over = true;
+            self.go(Mode::Down);
+        } else if !settled {
+            e.next = self.clock + 0.4;
+        } else if self.clock >= e.next {
+            let more = e.visits < VISITS && self.clock < STAY_SECS;
+            if more && self.lock_on(Some(Prey::Pointer)) {
+                e.visits += 1;
+            } else if more && self.pointer.is_none() {
+                e.next = self.clock + 0.5;
+            } else {
+                self.fly_off();
+            }
+        }
+        let over = e.over;
+        self.errand = Some(e);
+        over
+    }
+
     fn think(&mut self) {
-        if self.game.is_some() {
+        if self.playing() {
             return self.play();
+        }
+        if self.errand.is_some() && self.run_errand() {
+            return;
         }
         if self.calm() && self.reel.is_none() {
             self.idle();
@@ -1238,10 +1447,8 @@ impl Sim {
             }
             Mode::Off => {
                 self.steer(self.goal, 340. * k, 10.);
-                let far = 110. * k;
-                let out = self.at.0 < -far || self.at.1 < -far || self.at.0 > self.room.0 + far;
                 // Its new body may still be on its way, or never come.
-                if out && (self.ready || self.coming.is_none()) || self.in_mode > 8. {
+                if self.outside() && (self.ready || self.coming.is_none()) || self.in_mode > 8. {
                     if self.ready {
                         self.wear(false);
                         self.say(Cue::Chatter);
@@ -1526,7 +1733,7 @@ impl Sim {
         let settled = self.coming.is_none() || self.mode == Mode::Off || self.mode == Mode::Down;
         let calm = settled && (self.calm() || self.mode == Mode::Leave && self.in_mode > 0.3);
         let there = matches!(self.mode, Mode::Hover | Mode::Escort);
-        let (worn, played) = (self.coming.is_none(), self.game.is_none());
+        let (worn, played) = (self.coming.is_none(), !self.playing());
         let Some(r) = &mut self.reel else { return };
         r.left -= STEP;
         r.blink = (r.blink - STEP).max(0.);
@@ -1603,6 +1810,8 @@ impl Sim {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pipes::tests::rules;
+    use super::super::pipes::{Tile, step};
     use super::*;
 
     const ROOM: At = (1200., 760.);
@@ -1625,8 +1834,10 @@ mod tests {
         let mut seen = vec![];
         for _ in 0..(secs * 60.) as usize {
             for e in s.tick(1. / 60., pointer) {
-                if let Event::Fetch(b) = e {
-                    s.fetched(b, true);
+                match e {
+                    Event::Fetch(b) => s.fetched(b, true),
+                    Event::Board(_) => s.dealt(Some((300., 380.))),
+                    _ => {}
                 }
                 seen.push(e);
             }
@@ -1647,6 +1858,86 @@ mod tests {
 
     fn cues(seen: &[Event], cue: Cue) -> usize {
         seen.iter().filter(|e| matches!(e, Event::Cue(c, _) if *c == cue)).count()
+    }
+
+    fn with_pipes(seed: u64) -> Sim {
+        let mut s = arrived(all(), Habits { kind: 1, alarm: 2, ..quiet() }, seed);
+        s.boards = vec![rules(6)];
+        s
+    }
+
+    /// A game by hand, in which the liquid rushes into this tile first.
+    fn rushed(tile: Tile) -> (Sim, Vec<Event>) {
+        let mut s = with_pipes(5);
+        let at = s.at;
+        s.click(at);
+        run(&mut s, 1., None);
+        let b = &mut s.pipes.as_mut().unwrap().board;
+        let i = b.index(step(b.start, b.inward(b.start)));
+        b.spots[i].tile = tile;
+        s.press_on();
+        let seen = run(&mut s, 3., Some((200., 200.)));
+        assert!(s.pipes.is_none());
+        (s, seen)
+    }
+
+    #[test]
+    fn pipes_win_it_over_or_set_it_off() {
+        let mut s = with_pipes(4);
+        s.start_game(true);
+        let seen = run(&mut s, 40., None);
+        assert_eq!((cues(&seen, Cue::PipesWon), s.ours), (1, true));
+        assert!(!s.playing() && seen.contains(&Event::Stop(Cue::PipesFlow)));
+
+        let (s, seen) = rushed(Tile::Alarm);
+        assert!(s.attacking() && seen.contains(&Event::Call(2)));
+        let (s, seen) = rushed(Tile::Short);
+        assert!(!s.attacking() && seen.iter().filter(|e| **e == Event::Sting).count() == 3);
+        // In from the left, an upright pipe leads nowhere.
+        let (s, seen) = rushed(Tile::StraightV);
+        assert!(s.attacking() && !s.ours && !seen.contains(&Event::Call(2)));
+    }
+
+    #[test]
+    fn without_its_board_there_is_the_needle() {
+        let mut s = with_pipes(6);
+        s.start_game(false);
+        assert!(s.pipes.is_some());
+        s.dealt(None);
+        assert!(s.pipes.is_none() && s.game.is_some());
+        s.quit_game();
+        s.resize((400., 300.), 150.);
+        s.start_game(false);
+        assert!(s.pipes.is_none() && s.game.is_some());
+    }
+
+    #[test]
+    fn one_called_in_comes_twice_and_leaves_for_good() {
+        let mut s = Sim::called(ROOM, 150., all(), 0, 7);
+        let seen = run(&mut s, 60., Some((600., 500.)));
+        assert_eq!(cues(&seen, Cue::Lock), 2);
+        assert!(!s.up());
+        run(&mut s, TRACES_SECS + 1., None);
+        assert!(s.gone());
+
+        let mut s = Sim::called(ROOM, 150., all(), 0, 8);
+        s.dismiss();
+        let seen = run(&mut s, 30., Some((600., 500.)));
+        assert!(cues(&seen, Cue::Lock) == 0 && !s.up());
+    }
+
+    #[test]
+    fn one_called_in_is_shot_down_not_won_over() {
+        let mut s = Sim::called(ROOM, 150., all(), 0, 9);
+        run(&mut s, 4., None);
+        for _ in 0..HEALTH {
+            assert!(s.up() && !s.gone());
+            let at = s.at;
+            s.click(at);
+        }
+        assert!(!s.up() && !s.playing());
+        let seen = run(&mut s, TRACES_SECS + 1., None);
+        assert!(s.gone() && !seen.iter().any(|e| matches!(e, Event::Fetch(_))));
     }
 
     #[test]

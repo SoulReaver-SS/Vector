@@ -54,6 +54,24 @@ pub enum Cue {
     GameStop,
     GameWon,
     GameLost,
+    /// The game of pipes comes up, and its liquid runs.
+    PipesOn,
+    PipesFlow,
+    /// A tile is turned over: any, an alarm, or a short.
+    PipesFlip,
+    PipesAlarm,
+    PipesShort,
+    PipesLift,
+    PipesSwap,
+    /// One that can't be moved was asked to.
+    PipesStuck,
+    /// The liquid is through a tile.
+    PipesFill,
+    PipesWon,
+    PipesLost,
+    /// The liquid reached an alarm or a short.
+    PipesHit,
+    PipesStop,
 }
 
 /// The kinds of sound with a volume of their own.
@@ -66,7 +84,7 @@ pub enum Group {
 }
 
 impl Cue {
-    pub const ALL: [Cue; 32] = [
+    pub const ALL: [Cue; 45] = [
         Cue::Hum,
         Cue::Lock,
         Cue::LockSpot,
@@ -99,6 +117,19 @@ impl Cue {
         Cue::GameStop,
         Cue::GameWon,
         Cue::GameLost,
+        Cue::PipesOn,
+        Cue::PipesFlow,
+        Cue::PipesFlip,
+        Cue::PipesAlarm,
+        Cue::PipesShort,
+        Cue::PipesLift,
+        Cue::PipesSwap,
+        Cue::PipesStuck,
+        Cue::PipesFill,
+        Cue::PipesWon,
+        Cue::PipesLost,
+        Cue::PipesHit,
+        Cue::PipesStop,
     ];
 
     pub fn name(self) -> &'static str {
@@ -135,6 +166,19 @@ impl Cue {
             Cue::GameStop => "game-stop",
             Cue::GameWon => "game-won",
             Cue::GameLost => "game-lost",
+            Cue::PipesOn => "pipes-on",
+            Cue::PipesFlow => "pipes-flow",
+            Cue::PipesFlip => "pipes-flip",
+            Cue::PipesAlarm => "pipes-alarm",
+            Cue::PipesShort => "pipes-short",
+            Cue::PipesLift => "pipes-lift",
+            Cue::PipesSwap => "pipes-swap",
+            Cue::PipesStuck => "pipes-stuck",
+            Cue::PipesFill => "pipes-fill",
+            Cue::PipesWon => "pipes-won",
+            Cue::PipesLost => "pipes-lost",
+            Cue::PipesHit => "pipes-hit",
+            Cue::PipesStop => "pipes-stop",
         }
     }
 

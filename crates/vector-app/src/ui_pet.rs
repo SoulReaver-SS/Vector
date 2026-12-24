@@ -133,9 +133,7 @@ fn menu(pet: &State, o: &Options, packs: Vec<(String, bool)>) -> Vec<Row> {
             pick(t::pet_effects_smoke(), o.smoke, set(o, |o| o.smoke ^= true)),
         ],
     ));
-    let mut game = vec![pick(t::pet_on(), o.habits.game, set(o, |o| o.habits.game ^= true)), line(), head(t::pet_game_size())];
-    game.extend(steps(o, [t::pet_small(), t::pet_medium(), t::pet_large()], |o| &mut o.gauge));
-    rows.push(sub(t::pet_game(), game));
+    rows.push(sub(t::pet_game(), game(pet, o)));
     if !pet.demo {
         rows.push(unless(!pet.up, pick(t::pet_destroy(), false, Act::Destroy)));
     }
@@ -237,6 +235,25 @@ fn edges(o: &Options) -> Vec<Row> {
     rows
 }
 
+fn game(pet: &State, o: &Options) -> Vec<Row> {
+    let mut rows = vec![pick(t::pet_on(), o.habits.game, set(o, |o| o.habits.game ^= true)), line()];
+    if !pet.boards.is_empty() {
+        rows.extend(steps(o, [t::pet_game_needle(), t::pet_game_pipes(), t::pet_game_either()], |o| &mut o.habits.kind));
+        rows.push(line());
+        let board = |label: SharedString, b: Option<u8>| pick(label, o.habits.board == b, set(o, |o| o.habits.board = b));
+        let mut boards: Vec<Row> = (0u8..).zip(&pet.boards).map(|(i, name)| board(name.clone().into(), Some(i))).collect();
+        boards.extend([line(), board(t::pet_game_any(), None)]);
+        rows.push(sub(t::pet_game_board(), boards));
+        let flow = [t::pet_game_slow(), t::pet_normal(), t::pet_game_fast()];
+        rows.push(sub(t::pet_game_flow(), steps(o, flow, |o| &mut o.habits.flow)));
+        let alarm = [t::pet_game_alarm_none(), t::pet_game_alarm_one(), t::pet_game_alarm_all()];
+        rows.extend([sub(t::pet_game_alarm(), steps(o, alarm, |o| &mut o.habits.alarm)), line()]);
+    }
+    rows.push(head(t::pet_game_size()));
+    rows.extend(steps(o, [t::pet_small(), t::pet_medium(), t::pet_large()], |o| &mut o.gauge));
+    rows
+}
+
 fn sound(o: &Options) -> Vec<Row> {
     let mut rows = vec![pick(t::pet_sound_mute(), o.muted, set(o, |o| o.muted ^= true)), line(), head(t::pet_sound_volume())];
     rows.extend(volumes(o, [20, 40, 60, 80, 100], |o| &mut o.volume));
@@ -295,10 +312,11 @@ mod tests {
             bodies: vec![("a".into(), "One".into(), true), ("b".into(), "Two".into(), false)],
             tough: true,
             lights: true,
+            boards: vec!["First".into(), "Second".into()],
         };
         let o = Options::default();
         let all = check(&menu(&state(false), &o, vec![("x".into(), true), ("y".into(), false)]));
-        assert!(all > 60 && check(&menu(&state(true), &o, vec![])) < all);
+        assert!(all > 70 && check(&menu(&state(true), &o, vec![])) < all);
     }
 
     #[test]
@@ -317,6 +335,7 @@ mod tests {
             bodies,
             tough: false,
             lights: true,
+            boards: vec![],
         };
         let rows = switch(&state, &o);
         let off = rows.iter().find_map(|(_, act)| match act {

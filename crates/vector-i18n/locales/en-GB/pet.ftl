@@ -1,5 +1,5 @@
 ### A pet: a small character that flies about over Vector's window. This is its right-click menu,
-### and the game that hacks it.
+### and the two games that hack it.
 
 ## Shared by several of its options
 
@@ -91,9 +91,27 @@ pet-effects = Effects
 pet-effects-wreck = Wreckage
 pet-effects-holes = Bullet Holes
 pet-effects-smoke = Smoke When Damaged
-# Stopping a needle on a gauge to hack the pet. Without it, one click is enough.
+# A small game to hack the pet. Without it, one click is enough.
 pet-game = Hacking Game
-pet-game-size = Gauge Size
+# The two games: stopping a needle on a gauge, and laying pipes for a liquid that is already
+# running. Either picks one at random each time.
+pet-game-needle = Needle
+pet-game-pipes = Pipes
+pet-game-either = Either
+# Under this are the names of the boards the pipes are laid on.
+pet-game-board = Board
+pet-game-any = Any
+# How fast the liquid runs.
+pet-game-flow = Flow Speed
+pet-game-slow = Slow
+pet-game-fast = Fast
+# How many more pets come to attack when the liquid reaches an alarm.
+pet-game-alarm = An Alarm Calls In
+pet-game-alarm-none = None
+pet-game-alarm-one = One
+pet-game-alarm-all = As Many as the Board Says
+# The heading over how large the game is shown.
+pet-game-size = Game Size
 pet-destroy = Blow It Up
 # Clicks reach what is under it.
 pet-through = Click Through
@@ -107,7 +125,7 @@ pet-hidden = Hidden. Bring it back in Settings, under { $page }.
 
 pet-game-title = HACKING
 pet-game-hint = Click or press Space to stop the needle · Esc cancels
-# In place of the hint while the demo plays it.
+# In place of either game's hint while the demo plays it.
 pet-game-auto = Demo: hacking itself
 # Where the needle stopped, in large letters over the gauge: on the green, on the blue which skips
 # a round, on the red which stings, or on nothing, which loses the game.
@@ -115,3 +133,9 @@ pet-game-pass = OK
 pet-game-bonus = BONUS
 pet-game-sting = SHOCK
 pet-game-miss = ALARM
+
+## The hacking game's board of pipes
+
+# On the plaque that lets the liquid run fast through what is laid.
+pet-pipes-rush = RUSH
+pet-pipes-keys = Space: rush the flow · Esc: give up

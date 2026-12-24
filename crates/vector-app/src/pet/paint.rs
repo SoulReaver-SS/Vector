@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use gpui::{
     App, Bounds, FontWeight, Hsla, PathBuilder, PathStyle, Pixels, Point, RenderImage, SharedString, StrokeOptions, TextAlign,
-    Window, point, px, quad, size,
+    TextRun, Window, WrappedLine, point, px, quad, size,
 };
 
-use super::pack::{Art, Ask, FULL};
+use super::pack::{Art, Ask, FULL, PLAIN};
 use super::sim::{At, apart};
 
 /// A beam's side before it is laid out, which has to fit in the window.
@@ -24,6 +24,7 @@ pub enum Draw {
     /// One line through all of these.
     Bolt(Vec<At>, f32, Hsla),
     Text(Text),
+    Column(Column),
 }
 
 /// Where a beam starts, which way it points (radians), and how long and wide it is.
@@ -56,6 +57,22 @@ pub struct Text {
     pub most: f32,
 }
 
+/// A heading and a text under it, wrapped to `size`'s width, and one more text at the foot.
+pub struct Column {
+    pub at: At,
+    pub size: At,
+    pub head: Words,
+    pub text: Words,
+    pub foot: Words,
+}
+
+pub struct Words {
+    pub text: SharedString,
+    pub size: f32,
+    pub bold: bool,
+    pub color: Hsla,
+}
+
 /// Turns what is to be drawn into [`Draw`]s, back to front.
 pub struct Brush<'a> {
     pub art: &'a mut Art,
@@ -77,6 +94,20 @@ impl Brush<'_> {
         if let Some(made) = self.made(art, side, side, turn, tint, strength) {
             self.out.push(Draw::Picture(square(at, shown), made.image));
         }
+    }
+
+    /// A picture that rests, `size` large with its middle at `at`: dot for dot, so it stays sharp.
+    pub fn still(&mut self, art: u16, at: At, size: At, strength: f32) {
+        if let Some(made) = self.made(Some(art), size.0, size.1, 0, PLAIN, strength) {
+            self.put(made.image, at, size);
+        }
+    }
+
+    pub fn put(&mut self, image: Arc<RenderImage>, at: At, (w, h): At) {
+        let scale = self.scale;
+        let dots = |v: f32| (v * scale).round() / scale;
+        let corner = spot((dots(at.0 - w / 2.), dots(at.1 - h / 2.)));
+        self.out.push(Draw::Picture(Bounds::new(corner, size(px(dots(w)), px(dots(h)))), image));
     }
 
     /// A picture pointing up, laid from its bottom edge's middle at `from` along `toward`.
@@ -207,15 +238,46 @@ impl Draw {
                 }
             }
             Draw::Text(t) => t.paint(o, window, cx),
+            Draw::Column(c) => c.paint(o, window, cx),
+        }
+    }
+}
+
+fn run(text: &str, bold: bool, color: Hsla, window: &Window) -> TextRun {
+    let mut run = window.text_style().to_run(text.len());
+    run.color = color;
+    run.font.weight = if bold { FontWeight::BOLD } else { FontWeight::NORMAL };
+    run
+}
+
+impl Words {
+    /// Its lines, how far apart they are, and how high they stand together.
+    fn lines(&self, wide: f32, window: &Window) -> (Vec<WrappedLine>, Pixels, f32) {
+        let high = px(self.size * 1.35);
+        let run = run(&self.text, self.bold, self.color, window);
+        let shaped = window.text_system().shape_text(self.text.clone(), px(self.size), &[run], Some(px(wide)), None);
+        let lines: Vec<WrappedLine> = shaped.map(|l| l.into_iter().collect()).unwrap_or_default();
+        let all = lines.iter().map(|l| f32::from(l.size(high).height)).sum();
+        (lines, high, all)
+    }
+}
+
+impl Column {
+    fn paint(self, o: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        let parts = [&self.head, &self.text, &self.foot].map(|w| w.lines(self.size.0, window));
+        let tops = [0., parts[0].2 + self.text.size * 0.25, self.size.1 - parts[2].2];
+        for ((lines, high, _), mut down) in parts.into_iter().zip(tops) {
+            for line in lines {
+                line.paint(spot((self.at.0, self.at.1 + down)) + o, high, TextAlign::Left, None, window, cx).ok();
+                down += f32::from(line.size(high).height);
+            }
         }
     }
 }
 
 impl Text {
     fn paint(self, o: Point<Pixels>, window: &mut Window, cx: &mut App) {
-        let mut run = window.text_style().to_run(self.text.len());
-        run.color = self.color;
-        run.font.weight = if self.bold { FontWeight::BOLD } else { FontWeight::NORMAL };
+        let run = run(&self.text, self.bold, self.color, window);
         let shape = |size: f32| window.text_system().shape_line(self.text.clone(), px(size), std::slice::from_ref(&run), None);
         let mut size_now = self.size;
         let mut line = shape(size_now);

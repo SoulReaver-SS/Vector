@@ -1,17 +1,21 @@
 //! A pet: a character from a pack in the data directory's `pets/` that flies about over Vector's
-//! window. It looks at new messages, picks fights, and can be shot, thrown, or won over in a
-//! small game. Off unless a pack is there; its options are this device's own.
+//! window. It looks at new messages, picks fights, and can be shot, thrown, or won over in one of
+//! two small games. Off unless a pack is there; its options are this device's own.
 
 mod demo;
 mod edge;
+mod flyer;
 mod fx;
 mod game;
 mod gauge;
 mod options;
 mod pack;
 mod paint;
+mod pipe_art;
+mod pipes;
 mod sim;
 mod sound;
+mod table;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -20,34 +24,32 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, DispatchPhase, FocusHandle, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Task, WeakEntity, Window, canvas, div, px, size,
+    Context, DispatchPhase, FocusHandle, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Task, WeakEntity, Window, canvas, div, px,
 };
 use web_time::Instant;
 
 use crate::backend::device;
 use crate::ui::VectorApp;
 pub use edge::{BOTTOM, LEFT, RIGHT, TOP};
-use fx::{Ends, Stage};
+use flyer::Flyer;
 pub use options::{Options, SIZES};
-use pack::{Body, PLAIN, Pack, Skin};
-use paint::{Beam, Brush, Draw, spot, steps, toward};
+use pack::{Body, Pack, Skin};
+use paint::{Brush, Draw};
 pub use sim::{Prey, Temper};
-use sim::{At, Event, Rng, Sim, apart};
+use sim::{At, Event, Rng, Sim, Traits, Weapon, apart};
 use sound::{Cue, Group, Sounds};
+use table::Table;
 
 pub const ON_KEY: &str = "pet";
 const PACK_KEY: &str = "pet_pack";
 /// A press that moves this far picks it up.
 const DRAG: f32 = 8.;
-/// The projection slot the searchlight is laid out through; the badge card has the first six.
-const BEAM_SLOT: u8 = gpui::PROJECTION_SLOTS as u8;
+/// How many an alarm calls in at most.
+const CALLED: usize = 3;
 /// The gap between draws while nobody is at the window.
 const IDLE_FRAME: Duration = Duration::from_millis(50);
-/// By [`Options::lamps`]: how much of a beam shows, how wide it is, and how much of the lamp.
-const LAMPS: [(f32, f32, f32); 4] = [(0., 0., 0.), (0.15, 95., 0.55), (0.3, 125., 0.9), (0.52, 165., 1.)];
-/// By [`Options::reach`].
-const REACH: [f32; 3] = [180., 330., 580.];
+/// How large either game is, by [`Options::gauge`].
 const GAUGE: [f32; 3] = [0.8, 1., 1.3];
 
 static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -115,18 +117,15 @@ pub struct State {
     pub tough: bool,
     /// It has lamps to shine with.
     pub lights: bool,
+    /// The names of its pack's boards of pipes.
+    pub boards: Vec<String>,
 }
 
 struct Press {
+    /// Which one: [`Flyer::id`].
+    who: u32,
     from: At,
     held: bool,
-}
-
-/// What its muzzle shows for a moment after a shot.
-struct Flash {
-    left: f32,
-    star: Option<u16>,
-    turn: i16,
 }
 
 struct Loaded {
@@ -134,9 +133,19 @@ struct Loaded {
     skin: Option<Skin>,
     /// The body it is about to change to.
     next: Option<Skin>,
-    sim: Sim,
-    stage: Stage,
+    me: Flyer,
+    /// Those an alarm called in, and what they look like.
+    guests: Vec<Flyer>,
+    theirs: Option<Skin>,
+    /// The board of pipes, while one is up.
+    table: Option<Table>,
     sounds: Option<Sounds>,
+}
+
+impl Loaded {
+    fn flyer(&mut self, id: u32) -> Option<&mut Flyer> {
+        std::iter::once(&mut self.me).chain(&mut self.guests).find(|f| f.id == id)
+    }
 }
 
 pub struct Pet {
@@ -146,14 +155,11 @@ pub struct Pet {
     /// Someone is on a call: it keeps quiet.
     pub hush: bool,
     rng: Rng,
-    /// Where it is in the loop of its movement.
-    phase: f32,
-    flash: Option<Flash>,
-    shake: f32,
-    puff_in: f32,
     press: Option<Press>,
     /// Where the game's gauge is, while one is on.
     gauge: Option<At>,
+    /// A game is on that takes clicks and keys.
+    by_hand: bool,
     focus: FocusHandle,
     /// What had the keyboard before the game took it.
     before: Option<FocusHandle>,
@@ -165,6 +171,11 @@ pub struct Pet {
     quiet: bool,
     last: Instant,
     fetching: Option<Task<()>>,
+    /// The pictures of the board, and of those called in, being read.
+    dealing: Option<Task<()>>,
+    calling: Option<Task<()>>,
+    /// How many have been called in so far.
+    calls: u32,
     wake: Option<Task<()>>,
     /// What keeps it going while Vector is hidden.
     unseen: Option<Task<()>>,
@@ -180,12 +191,9 @@ impl Pet {
             options: Options::stored(),
             hush: false,
             rng: Rng::new(seed),
-            phase: 0.,
-            flash: None,
-            shake: 0.,
-            puff_in: 0.,
             press: None,
             gauge: None,
+            by_hand: false,
             focus: cx.focus_handle(),
             before: None,
             drawn_side: 0,
@@ -194,6 +202,9 @@ impl Pet {
             quiet: false,
             last: Instant::now(),
             fetching: None,
+            dealing: None,
+            calling: None,
+            calls: 0,
             wake: None,
             unseen: None,
         };
@@ -229,13 +240,14 @@ impl Pet {
         let rota = rota(&pack.bodies, &self.options);
         let seed = self.rng.between(1., 1e9) as u64;
         // Its room comes with the first draw.
-        let sim = Sim::new((1200., 760.), pack.size, traits, rota, self.options.habits, seed);
-        let stage = Stage::new(pack.strips.clone(), seed);
-        (self.flash, self.press, self.gauge, self.fetching) = (None, None, None, None);
-        (self.hum, self.drawn_side, self.phase) = (0., 0, 0.);
+        let mut sim = Sim::new((1200., 760.), pack.size, traits, rota, self.options.habits, seed);
+        sim.boards = pack.pipes.as_ref().map(|p| p.boards.clone()).unwrap_or_default();
+        let me = Flyer::new(0, sim, &pack, seed);
+        (self.press, self.gauge, self.fetching, self.dealing, self.calling) = (None, None, None, None, None);
+        (self.hum, self.drawn_side) = (0., 0);
         self.loops.clear();
         self.last = Instant::now();
-        self.loaded = Some(Loaded { pack, skin: None, next: None, sim, stage, sounds });
+        self.loaded = Some(Loaded { pack, skin: None, next: None, me, guests: vec![], theirs: None, table: None, sounds });
         cx.notify();
     }
 
@@ -243,14 +255,14 @@ impl Pet {
     fn fetch(&mut self, body: usize, cx: &mut Context<Self>) {
         let Some(l) = &mut self.loaded else { return };
         if l.skin.iter().chain(&l.next).any(|s| s.body == body) {
-            return l.sim.fetched(body, true);
+            return l.me.sim.fetched(body, true);
         }
-        let Some(order) = l.pack.order(body) else { return l.sim.fetched(body, false) };
+        let Some(order) = l.pack.order(body) else { return l.me.sim.fetched(body, false) };
         self.fetching = Some(cx.spawn(async move |this, cx| {
             let skin = cx.background_executor().spawn(async move { pack::skin(body, &order) }).await;
             this.update(cx, |pet, cx| {
                 let Some(l) = &mut pet.loaded else { return };
-                l.sim.fetched(body, skin.is_ok());
+                l.me.sim.fetched(body, skin.is_ok());
                 match skin {
                     Ok(skin) => l.next = Some(skin),
                     Err(e) => log::warn!("pet body {body}: {e}"),
@@ -262,7 +274,6 @@ impl Pet {
     }
 
     fn wear(&mut self, body: usize, seen: bool) {
-        let middle = self.middle();
         let Some(l) = &mut self.loaded else { return };
         if l.next.as_ref().is_some_and(|n| n.body == body) {
             l.skin = l.next.take();
@@ -271,15 +282,82 @@ impl Pet {
             s.body = body;
         }
         if seen {
-            l.stage.changed(middle);
+            l.me.changed();
         }
+    }
+
+    /// An alarm: up to `many` more come to its help, armed with a gun where the pack has one.
+    fn call(&mut self, many: usize, room: At) {
+        let side = self.side();
+        let Some(l) = &mut self.loaded else { return };
+        let traits: Vec<Traits> = l.pack.bodies.iter().map(|b| b.traits).collect();
+        let body = traits.iter().position(|t| t.weapon == Weapon::Gun && !t.ally).unwrap_or(0);
+        let here = l.guests.iter().filter(|g| g.sim.up()).count();
+        for _ in here..(here + many).min(CALLED) {
+            let seed = self.rng.between(1., 1e9) as u64;
+            self.calls += 1;
+            let sim = Sim::called(room, side, traits.clone(), body, seed);
+            l.guests.push(Flyer::new(self.calls, sim, &l.pack, seed));
+        }
+    }
+
+    /// Reads what those called in look like, once for all of them.
+    fn fetch_theirs(&mut self, body: usize, cx: &mut Context<Self>) {
+        let Some(l) = &mut self.loaded else { return };
+        if l.theirs.is_some() {
+            return l.guests.iter_mut().for_each(|g| g.sim.fetched(body, true));
+        }
+        if self.calling.is_some() {
+            return;
+        }
+        let Some(order) = l.pack.order(body) else { return };
+        self.calling = Some(cx.spawn(async move |this, cx| {
+            let skin = cx.background_executor().spawn(async move { pack::skin(body, &order) }).await;
+            this.update(cx, |pet, _| {
+                pet.calling = None;
+                let Some(l) = &mut pet.loaded else { return };
+                match skin {
+                    Ok(skin) => {
+                        l.theirs = Some(skin);
+                        l.guests.iter_mut().for_each(|g| g.sim.fetched(body, true));
+                    }
+                    Err(e) => {
+                        log::warn!("pet body {body}: {e}");
+                        l.guests.clear();
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Reads the pictures of one of the pack's boards; [`Self::keep_board`] puts it up.
+    fn deal(&mut self, which: usize, room: At, scale: f32, cx: &mut Context<Self>) {
+        let Some(l) = &mut self.loaded else { return };
+        l.table = None;
+        let Some(told) = l.pack.pipes.clone() else { return l.me.sim.dealt(None) };
+        let (dir, k) = (l.pack.dir.clone(), table::fit(room, GAUGE[self.options.gauge as usize]));
+        self.dealing = Some(cx.spawn(async move |this, cx| {
+            let table = cx.background_executor().spawn(async move { Table::new(&dir, told, which, k, scale) }).await;
+            this.update(cx, |pet, _| {
+                let Some(l) = &mut pet.loaded else { return };
+                match table {
+                    Ok(table) => l.table = Some(table),
+                    Err(e) => {
+                        log::warn!("pet board {which}: {e}");
+                        l.me.sim.dealt(None);
+                    }
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Something new at this part of the window: it goes to look.
     pub fn glance(&mut self, x: f32, y: f32, window: &Window) {
         let room = window.viewport_size();
         if let Some(l) = &mut self.loaded {
-            l.sim.glance((f32::from(room.width) * x, f32::from(room.height) * y));
+            l.me.sim.glance((f32::from(room.width) * x, f32::from(room.height) * y));
         }
     }
 
@@ -297,15 +375,16 @@ impl Pet {
         let l = self.loaded.as_ref()?;
         let bodies = &l.pack.bodies;
         Some(State {
-            name: bodies.get(l.sim.body)?.name.clone(),
-            demo: l.sim.in_demo(),
-            ours: l.sim.ours,
-            settled: l.sim.traits().ally || l.sim.game.is_some() || !l.sim.up(),
-            up: l.sim.up(),
-            can_attack: l.sim.can_attack(),
-            bodies: bodies.iter().enumerate().map(|(i, b)| (b.key.clone(), b.name.clone(), i == l.sim.body)).collect(),
+            name: bodies.get(l.me.sim.body)?.name.clone(),
+            demo: l.me.sim.in_demo(),
+            ours: l.me.sim.ours,
+            settled: l.me.sim.traits().ally || l.me.sim.playing() || !l.me.sim.up(),
+            up: l.me.sim.up(),
+            can_attack: l.me.sim.can_attack(),
+            bodies: bodies.iter().enumerate().map(|(i, b)| (b.key.clone(), b.name.clone(), i == l.me.sim.body)).collect(),
             tough: bodies.iter().any(|b| b.traits.tough),
             lights: l.pack.strips.beam.is_some() || l.pack.strips.flare.is_some(),
+            boards: l.pack.pipes.iter().flat_map(|p| &p.boards).map(|b| b.name.clone()).collect(),
         })
     }
 
@@ -324,13 +403,13 @@ impl Pet {
             act => {
                 let Some(l) = &mut self.loaded else { return };
                 match act {
-                    Act::Demo if l.sim.in_demo() => l.sim.stop_demo(),
-                    Act::Demo => l.sim.start_demo(),
-                    Act::Side => l.sim.change_sides(),
-                    Act::Attack(prey) => l.sim.attack(prey),
-                    Act::Destroy => l.sim.destroy(),
+                    Act::Demo if l.me.sim.in_demo() => l.me.sim.stop_demo(),
+                    Act::Demo => l.me.sim.start_demo(),
+                    Act::Side => l.me.sim.change_sides(),
+                    Act::Attack(prey) => l.me.sim.attack(prey),
+                    Act::Destroy => l.me.sim.destroy(),
                     Act::Change(to) => {
-                        l.sim.change(to);
+                        l.me.sim.change(to);
                         // One told to stay as it is stays as it is now told to be.
                         if let (Some(b), true) = (to.and_then(|i| l.pack.bodies.get(i)), self.options.only.is_some()) {
                             self.options.only = Some(b.key.clone());
@@ -350,9 +429,9 @@ impl Pet {
         let o = &self.options;
         if let Some(l) = &mut self.loaded {
             let rota = rota(&l.pack.bodies, o);
-            if l.sim.habits != o.habits || l.sim.rota != rota {
-                (l.sim.habits, l.sim.rota) = (o.habits, rota);
-                l.sim.rewind();
+            if l.me.sim.habits != o.habits || l.me.sim.rota != rota {
+                (l.me.sim.habits, l.me.sim.rota) = (o.habits, rota);
+                l.me.sim.rewind();
             }
         }
         for cue in self.loops.clone() {
@@ -362,11 +441,6 @@ impl Pet {
 
     fn side(&self) -> f32 {
         self.loaded.as_ref().map_or(0., |l| l.pack.size * self.options.size as f32 / 100.)
-    }
-
-    /// Its middle as it is drawn.
-    fn middle(&self) -> At {
-        self.loaded.as_ref().map_or((0., 0.), |l| (l.sim.at.0, l.sim.at.1 + l.sim.bob()))
     }
 
     /// Runs the time since the last draw.
@@ -379,81 +453,61 @@ impl Pet {
         let mouse = window.mouse_position();
         let mouse = window.is_window_hovered().then(|| (f32::from(mouse.x), f32::from(mouse.y)));
         let Some(l) = &mut self.loaded else { return };
-        l.sim.resize(room, side);
-        l.sim.scans = self.options.searchlight || l.sim.in_demo();
-        for e in l.sim.tick(dt, mouse) {
-            self.on_event(e, mouse, cx);
+        l.me.sim.resize(room, side);
+        l.me.sim.scans = self.options.searchlight || l.me.sim.in_demo();
+        let mut events: Vec<(u32, Event)> = l.me.sim.tick(dt, mouse).into_iter().map(|e| (0, e)).collect();
+        let over = l.me.sim.ours || l.me.sim.in_demo();
+        for g in &mut l.guests {
+            g.sim.resize(room, side);
+            g.sim.scans = self.options.searchlight;
+            if over {
+                g.sim.dismiss();
+            }
+            let id = g.id;
+            events.extend(g.sim.tick(dt, mouse).into_iter().map(|e| (id, e)));
         }
+        l.guests.retain(|g| !g.sim.gone());
+        if l.guests.is_empty() {
+            l.theirs = None;
+        }
+        let scale = window.scale_factor();
+        for (who, e) in events {
+            match e {
+                Event::Board(which) => self.deal(which, room, scale, cx),
+                Event::Call(many) => self.call(many, room),
+                e => self.on_event(who, e, mouse, cx),
+            }
+        }
+        self.keep_board(dt, mouse, room, window, cx);
         self.keep_gauge(room, window, cx);
         self.age(dt, room.1);
     }
 
     fn age(&mut self, dt: f32, floor: f32) {
-        let ends = Ends {
-            muzzle: self.anchor(|b| &b.muzzle),
-            aim: self.loaded.as_ref().map_or((0., 0.), |l| l.sim.aim),
-            laser: self.loaded.as_ref().filter(|l| l.sim.beam).map(|l| l.sim.burning()),
-            floor,
-            side: self.side(),
-        };
-        let (at, smokes) = (self.middle(), self.options.smoke);
+        let (side, o) = (self.side(), &self.options);
         let Some(l) = &mut self.loaded else { return };
-        let demo = l.sim.in_demo();
-        l.stage.leaves_holes = self.options.holes || demo;
-        l.stage.leaves_wreck = self.options.wreckage || demo;
-        // Its rotor stutters once it is close to breaking down.
-        let failing = l.sim.health <= 3;
-        let pace = if failing { self.rng.between(0., 1.3) } else { 1. };
-        self.phase = (self.phase + dt * l.pack.spin * pace) % l.pack.phases as f32;
-        self.shake -= dt;
-        self.flash.take_if(|f| {
-            f.left -= dt;
-            f.left <= 0.
-        });
-        self.puff_in -= dt;
-        if (smokes || demo) && failing && l.sim.up() && self.puff_in <= 0. {
-            self.puff_in = 0.12;
-            let from = self.rng.near((at.0, at.1 - ends.side * 0.17), 10. * ends.side / sim::DRAWN);
-            l.stage.puff(from);
+        let mut heard = vec![];
+        for f in std::iter::once(&mut l.me).chain(&mut l.guests) {
+            let id = f.id;
+            heard.extend(f.age(&l.pack, side, dt, floor, o).into_iter().map(|(cue, level)| (id, cue, level)));
         }
-        for (cue, level) in l.stage.tick(dt, &ends) {
-            self.play(cue, level);
+        for (who, cue, level) in heard {
+            self.play(who, cue, level);
         }
     }
 
-    fn body(&self) -> Option<&Body> {
-        let l = self.loaded.as_ref()?;
-        l.pack.bodies.get(l.sim.body)
-    }
-
-    fn heading(&self) -> usize {
-        self.loaded.as_ref().map_or(0, |l| ((l.sim.heading + 1.) / 2. * (l.pack.headings - 1) as f32).round() as usize)
-    }
-
-    /// Where a point on its pictures is in the window.
-    fn placed(&self, [x, y]: [f32; 2]) -> At {
-        let Some(l) = &self.loaded else { return (0., 0.) };
-        let (k, half) = (self.side() / l.pack.cell, l.pack.cell / 2.);
-        let (dx, dy) = ((x - half) * k, (y - half) * k);
-        let (sin, cos) = (steps(l.sim.tilt, 3) as f32).to_radians().sin_cos();
-        let (x, y) = self.middle();
-        (x + dx * cos - dy * sin, y + dx * sin + dy * cos)
-    }
-
-    fn anchor(&self, points: impl Fn(&Body) -> &Vec<[f32; 2]>) -> At {
-        match self.body().and_then(|b| points(b).get(self.heading())) {
-            Some(p) => self.placed(*p),
-            None => self.middle(),
-        }
-    }
-
-    fn play(&mut self, cue: Cue, level: f32) {
+    fn play(&mut self, who: u32, cue: Cue, level: f32) {
         let level = level * self.options.level(cue.group());
         if self.quiet || level <= 0. {
             return;
         }
-        if let Some(s) = self.loaded.as_ref().and_then(|l| l.sounds.as_ref()) {
+        let Some(l) = &mut self.loaded else { return };
+        let theirs = l.guests.iter().find(|g| g.id == who).map(|g| g.sim.body);
+        if let Some(s) = &mut l.sounds {
+            let own = s.body;
+            s.body = theirs.unwrap_or(own);
             s.play(cue, self.rng.below(s.takes(cue)), level);
+            s.body = own;
         }
     }
 
@@ -472,64 +526,97 @@ impl Pet {
         }
     }
 
-    fn on_event(&mut self, e: Event, pointer: Option<At>, cx: &mut Context<Self>) {
+    fn on_event(&mut self, who: u32, e: Event, pointer: Option<At>, cx: &mut Context<Self>) {
         match e {
-            Event::Cue(cue, level) => return self.play(cue, level),
+            Event::Cue(cue, level) => return self.play(who, cue, level),
             Event::Loop(cue) => {
                 self.loops.push(cue);
                 return self.start(cue);
             }
             Event::Stop(cue) => {
-                self.loops.retain(|c| *c != cue);
-                return self.stop(cue);
+                if let Some(i) = self.loops.iter().position(|c| *c == cue) {
+                    self.loops.remove(i);
+                }
+                // Another may still be at it.
+                if !self.loops.contains(&cue) {
+                    self.stop(cue);
+                }
+                return;
             }
-            Event::Fetch(body) => return self.fetch(body, cx),
-            Event::Wear(body, seen) => return self.wear(body, seen),
-            Event::Round(_) => self.fired(0.06, 0.05),
-            Event::Rocket(..) => self.fired(0.12, 0.12),
-            Event::Zap(_) => self.shake = self.shake.max(0.08),
-            Event::Struck(_, harmed) => self.shake = self.shake.max(if harmed { 0.25 } else { 0.15 }),
+            Event::Fetch(body) if who == 0 => return self.fetch(body, cx),
+            Event::Fetch(body) => return self.fetch_theirs(body, cx),
+            Event::Wear(body, seen) if who == 0 => return self.wear(body, seen),
             _ => {}
         }
-        let (muzzle, eye, at) = (self.anchor(|b| &b.muzzle), self.anchor(|b| &b.eye), self.middle());
-        let (gauge, scale) = (self.gauge.unwrap_or(at), GAUGE[self.options.gauge as usize]);
+        let (side, scale) = (self.side(), GAUGE[self.options.gauge as usize]);
+        let Some(l) = &mut self.loaded else { return };
+        let at = l.me.middle();
+        let from = match e {
+            Event::Shock(needle) => gauge::needle(self.gauge.unwrap_or(at), scale, needle),
+            Event::Sting => match (&l.table, &l.me.sim.pipes) {
+                (Some(table), Some(play)) => table.flow(&play.board),
+                _ => return,
+            },
+            e => {
+                let Loaded { pack, me, guests, .. } = l;
+                if let Some(f) = std::iter::once(me).chain(guests).find(|f| f.id == who) {
+                    f.show(e, pack, side);
+                }
+                return;
+            }
+        };
+        l.me.shock(from, pointer.unwrap_or(at));
+    }
+
+    /// Puts the board up beside it once its pictures are there, and takes it down with its game.
+    fn keep_board(&mut self, dt: f32, mouse: Option<At>, room: At, window: &mut Window, cx: &mut Context<Self>) {
         let side = self.side();
         let Some(l) = &mut self.loaded else { return };
-        let (s, aim) = (&mut l.stage, l.sim.aim);
-        match e {
-            Event::Round(to) => s.round(muzzle, to),
-            Event::Rocket(to, bend) => s.rocket(muzzle, to, bend),
-            Event::Burn(to) => s.burn(to),
-            Event::Zap(off) => s.zap(muzzle, (aim.0 + off.0, aim.1 + off.1), off),
-            Event::Struck(p, harmed) => s.struck(p, harmed),
-            Event::Bounced => s.bumped((at.0, at.1 - side * 0.27)),
-            Event::Destroyed(p) => s.explode(p),
-            Event::Sides(ours) => s.sides(eye, ours),
-            Event::Friend => s.friend(eye),
-            Event::Shock(needle) => s.shock(gauge::needle(gauge, scale, needle), pointer.unwrap_or(at)),
-            _ => {}
+        let sim = &mut l.me.sim;
+        let Some(table) = &mut l.table else { return };
+        if sim.pipes.as_ref().is_some_and(|p| !p.ready) {
+            let (at, beside) = table::place(sim.at, 120. * side / sim::DRAWN, table.k, room);
+            table.at = at;
+            sim.dealt(Some(beside));
+        }
+        for old in std::mem::take(&mut table.film().old) {
+            window.drop_image(old).ok();
+        }
+        let Some(play) = &mut sim.pipes else {
+            l.table = None;
+            return;
+        };
+        table.point(mouse, room);
+        table.tick(play, dt);
+        if let Some((stills, i)) = table.film_due() {
+            cx.spawn(async move |this, cx| {
+                let still = cx.background_executor().spawn(async move { pipe_art::still(&stills, i) }).await;
+                this.update(cx, |pet, _| {
+                    if let Some(table) = pet.loaded.as_mut().and_then(|l| l.table.as_mut()) {
+                        table.film().show(still);
+                    }
+                })
+                .ok();
+            })
+            .detach();
         }
     }
 
-    /// It shot: its muzzle lights up, and it jolts.
-    fn fired(&mut self, flash: f32, shake: f32) {
-        let Some(l) = &self.loaded else { return };
-        let stars = &l.pack.strips.flash;
-        let star = stars.get(self.rng.below(stars.len())).copied();
-        self.flash = Some(Flash { left: flash, star, turn: self.rng.below(12) as i16 * 30 });
-        self.shake = self.shake.max(shake);
-    }
-
-    /// Puts the gauge up when a game starts, with the keyboard on it, and gives that back after.
+    /// Puts the gauge up when its game starts. Either game has the keyboard while it is played by
+    /// hand, and gives it back after.
     fn keep_gauge(&mut self, room: At, window: &mut Window, cx: &mut Context<Self>) {
         let side = self.side();
         let Some(l) = &self.loaded else { return };
-        let game = l.sim.game.as_ref();
-        if game.is_some() == self.gauge.is_some() {
+        let sim = &l.me.sim;
+        self.gauge = sim.game.as_ref().map(|_| {
+            self.gauge.unwrap_or_else(|| gauge::place(sim.at, side / sim::DRAWN, GAUGE[self.options.gauge as usize], room))
+        });
+        let board = l.table.is_some() && sim.pipes.as_ref().is_some_and(|p| !p.auto);
+        let by_hand = board || sim.game.as_ref().is_some_and(|g| !g.auto);
+        if by_hand == self.by_hand {
             return;
         }
-        let by_hand = game.is_some_and(|g| !g.auto);
-        self.gauge = game.map(|_| gauge::place(l.sim.at, side / sim::DRAWN, GAUGE[self.options.gauge as usize], room));
+        self.by_hand = by_hand;
         let to = if by_hand {
             self.before = window.focused(cx);
             Some(self.focus.clone())
@@ -581,8 +668,8 @@ impl Pet {
                 s.hush();
             }
         }
-        let pace = (l.sim.v.0.hypot(l.sim.v.1) / 300.).min(1.);
-        let level = if quiet || !l.sim.up() { 0. } else { (0.38 + 0.62 * pace) * self.options.level(Group::Hum) };
+        let pace = (l.me.sim.v.0.hypot(l.me.sim.v.1) / 300.).min(1.);
+        let level = if quiet || !l.me.sim.up() { 0. } else { (0.38 + 0.62 * pace) * self.options.level(Group::Hum) };
         if level == 0. && self.hum > 0. {
             s.stop(Cue::Hum);
             self.hum = 0.;
@@ -598,107 +685,75 @@ impl Pet {
     /// Everything to paint this frame, back to front.
     fn draws(&mut self, window: &Window) -> Vec<Draw> {
         let scale = window.scale_factor();
-        let side = self.side();
-        let (eye, muzzle, middle, heading) = (self.anchor(|b| &b.eye), self.anchor(|b| &b.muzzle), self.middle(), self.heading());
-        let lamps: Vec<(At, f32, f32, f32)> = self
-            .body()
-            .and_then(|b| b.lamps.get(heading))
-            .into_iter()
-            .flatten()
-            .map(|&[x, y, dx, dy, long, seen]| (self.placed([x, y]), dy.atan2(dx), long, seen))
-            .collect();
-        let jolt = if self.shake > 0. { self.rng.near((0., 0.), 3. * side / sim::DRAWN) } else { (0., 0.) };
-        let Some(Loaded { pack, skin, sim: s, stage, .. }) = &mut self.loaded else { return vec![] };
+        let (side, o) = (self.side(), &self.options);
+        let Some(Loaded { pack, skin, me, guests, theirs, table, .. }) = &mut self.loaded else { return vec![] };
         let device = (side * scale).round() as u16;
         if device != self.drawn_side {
             self.drawn_side = device;
             pack.art.resized();
-            skin.iter_mut().for_each(|skin| skin.art.resized());
+            skin.iter_mut().chain(&mut *theirs).for_each(|skin| skin.art.resized());
         }
-        let strips = pack.strips.clone();
-        let k = side / pack.cell;
-        let full = side / sim::DRAWN;
-        let mut back = Brush { art: &mut pack.art, scale, out: vec![] };
-        stage.draw_holes(&mut back);
-        stage.draw(&mut back, side);
-        let demo = s.in_demo();
-        let lit = if demo { self.options.lamps.max(2) } else { self.options.lamps };
-        let (beam, wide, glow) = LAMPS[lit as usize];
-        let on = if s.up() && s.blink() { 1. } else { 0. };
-        // Out of the way, it doesn't shine across the whole window either.
-        let (dim, short) = if s.at_edges() { (0.55, 0.65) } else { (1., 1.) };
-        let tilt = steps(s.tilt, 3);
-        let turned = (tilt as f32).to_radians();
-        for &(at, way, long, _) in &lamps {
-            let much = beam * on * dim * (0.55 + 0.45 * long.min(1.));
-            let long = REACH[self.options.reach as usize] * full * short * long.max(0.22);
-            back.along(strips.beam, Beam { from: at, toward: way + turned, long, wide: wide * full }, [255, 179, 92], much);
+        let mut out = vec![];
+        for g in guests {
+            out = g.draw(pack, theirs.as_mut(), side, scale, o, out);
         }
-        if s.up() && s.lit > 0. && (self.options.searchlight || demo) {
-            let long = apart(eye, s.aim).max(1.);
-            let beam = Beam { from: eye, toward: toward(eye, s.aim), long: long * 1.15, wide: (long * 0.28).max(40.) };
-            back.beam(BEAM_SLOT, strips.beam, beam, [255, 64, 51], 0.55 * s.lit);
+        out = me.draw(pack, skin.as_mut(), side, scale, o, out);
+        if let (Some(game), Some(at)) = (&me.sim.game, self.gauge) {
+            let mut brush = Brush { art: &mut pack.art, scale, out };
+            gauge::draw(game, at, GAUGE[o.gauge as usize], &mut brush);
+            out = brush.out;
         }
-        let mut out = back.out;
-        if !s.up() {
-            return out;
+        if let (Some(table), Some(play)) = (table, &me.sim.pipes) {
+            out = table.draw(play, scale, out);
         }
-        if let Some(skin) = skin {
-            let look = if s.ours { 2 } else { s.attacking() as usize };
-            let id = skin.picture(look, heading, self.phase as usize);
-            // Scorched, once it is close to breaking down.
-            let tint = if s.health < 3 { [191; 3] } else { PLAIN };
-            let mut body = Brush { art: &mut skin.art, scale, out };
-            body.picture(Some(id), (middle.0 + jolt.0, middle.1 + jolt.1), side, side, tilt, tint, 1.);
-            out = body.out;
-        }
-        let mut front = Brush { art: &mut pack.art, scale, out };
-        for &(at, _, _, seen) in &lamps {
-            front.picture(strips.flare, at, 32. * k, 32. * k, 0, [255, 217, 140], glow * seen * on);
-        }
-        if let Some(f) = &self.flash {
-            let much = (f.left / 0.12).min(1.);
-            let cone = Beam { from: muzzle, toward: toward(muzzle, s.aim), long: 80. * k, wide: 46. * k };
-            front.along(strips.cone, cone, PLAIN, 0.9 * much);
-            front.picture(f.star, muzzle, 68. * k, 68. * k, f.turn, PLAIN, much);
-        }
-        if let (Some(game), Some(at)) = (&s.game, self.gauge) {
-            gauge::draw(game, at, GAUGE[self.options.gauge as usize], &mut front);
-        }
-        front.out
-    }
-
-    /// The part of it a click lands on, inside its rotor's sweep.
-    fn reach(&self) -> Option<Bounds<Pixels>> {
-        self.loaded.as_ref().filter(|l| l.sim.up())?;
-        let (w, h) = (self.side() * 0.62, self.side() * 0.55);
-        let (x, y) = self.middle();
-        Some(Bounds::new(spot((x - w / 2., y - h / 2.)), size(px(w), px(h))))
+        out
     }
 
     fn dragged(&mut self, p: At) {
         let (Some(press), Some(l)) = (&mut self.press, &mut self.loaded) else { return };
+        let Some(f) = l.flyer(press.who) else { return };
         if !press.held && apart(press.from, p) > DRAG {
             press.held = true;
-            l.sim.grab(press.from);
+            f.sim.grab(press.from);
         }
         if press.held {
-            l.sim.carry(p);
+            f.sim.carry(p);
         }
     }
 
-    fn released(&mut self, cx: &mut Context<Self>) {
-        if let (Some(press), Some(l)) = (self.press.take(), &mut self.loaded) {
-            if press.held { l.sim.throw() } else { l.sim.click(press.from) }
+    /// Something is held down: one that flies, or part of the board.
+    fn pressed(&self) -> bool {
+        self.press.is_some() || self.loaded.as_ref().and_then(|l| l.table.as_ref()).is_some_and(Table::dragging)
+    }
+
+    fn released(&mut self, at: At, cx: &mut Context<Self>) {
+        let press = self.press.take();
+        let Some(l) = &mut self.loaded else { return };
+        if let (Some(table), Some(play)) = (&mut l.table, &mut l.me.sim.pipes) {
+            table.release(&mut play.board, at);
+        }
+        if let Some(press) = press
+            && let Some(f) = l.flyer(press.who)
+        {
+            if press.held { f.sim.throw() } else { f.sim.click(press.from) }
         }
         cx.notify();
+    }
+
+    /// A press on the game that is on.
+    fn handle(&mut self, at: At) {
+        let Some(l) = &mut self.loaded else { return };
+        if let (Some(table), Some(play)) = (&mut l.table, &mut l.me.sim.pipes) {
+            return table.press(&mut play.board, at);
+        }
+        l.me.sim.stop_needle();
     }
 
     fn key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
         let Some(l) = &mut self.loaded else { return };
         match e.keystroke.key.as_str() {
-            "space" | "enter" => l.sim.stop_needle(),
-            "escape" => l.sim.quit_game(),
+            "space" | "enter" => l.me.sim.press_on(),
+            "escape" => l.me.sim.quit_game(),
             _ => return,
         }
         cx.stop_propagation();
@@ -717,6 +772,50 @@ impl Pet {
             }));
         }
     }
+
+    /// What takes the mouse and the keys where the game stands.
+    fn hand_on(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let table = self.loaded.as_ref().and_then(|l| l.table.as_ref());
+        let k = GAUGE[self.options.gauge as usize];
+        let ((x, y), (w, h)) = match table {
+            Some(table) => (table.at, table.extent()),
+            None => (self.gauge.unwrap_or_default(), (gauge::SIZE.0 * k, gauge::SIZE.1 * k)),
+        };
+        let play = self.loaded.as_ref().and_then(|l| l.me.sim.pipes.as_ref());
+        let pointing = table.zip(play).is_some_and(|(table, play)| table.pointing(&play.board));
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
+            .occlude()
+            .when(pointing, |d| d.cursor_pointer())
+            .track_focus(&self.focus)
+            // Keeps the app's own keys off it, as a menu does.
+            .key_context("Menu") // i18n-exempt: key context
+            .on_key_down(cx.listener(|p, e: &KeyDownEvent, _, cx| p.key(e, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|p, e: &MouseDownEvent, window, cx| {
+                    // A click elsewhere took the keys from it.
+                    window.focus(&p.focus, cx);
+                    p.handle((f32::from(e.position.x), f32::from(e.position.y)));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|p, _: &MouseDownEvent, _, cx| {
+                    // What is in hand goes back.
+                    if let Some(play) = p.loaded.as_mut().and_then(|l| l.me.sim.pipes.as_mut()) {
+                        play.board.put_back();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+    }
 }
 
 fn rota(bodies: &[Body], o: &Options) -> Vec<usize> {
@@ -731,14 +830,19 @@ impl Render for Pet {
         self.advance(window, cx);
         self.keep_sound(window);
         let draws = self.draws(window);
-        let reach = self.reach();
+        let side = self.side();
+        let flyers = self.loaded.iter().flat_map(|l| l.guests.iter().chain([&l.me]));
+        let reach: Vec<_> = flyers.filter_map(|f| f.reach(side).map(|b| (f.id, b))).collect();
         self.pace(window, cx);
         let through = self.options.through;
         let behavior = if through { HitboxBehavior::Normal } else { HitboxBehavior::BlockMouseExceptScroll };
         let pet = cx.entity().downgrade();
         let layer = canvas(
-            move |room, window, _| reach.map(|b| window.insert_hitbox(b + room.origin, behavior)),
-            move |room, hit, window, cx| {
+            move |room, window, _| {
+                let hits = reach.into_iter().map(|(who, b)| (who, window.insert_hitbox(b + room.origin, behavior)));
+                hits.collect::<Vec<_>>()
+            },
+            move |room, hits, window, cx| {
                 for d in draws {
                     d.paint(room, window, cx);
                 }
@@ -751,31 +855,31 @@ impl Render for Pet {
                     }
                     moved
                         .update(cx, |p, cx| match e.pressed_button {
-                            _ if p.press.is_none() => {}
+                            _ if !p.pressed() => {}
                             Some(MouseButton::Left) => p.dragged(at(e.position)),
                             // Let go of outside the window.
-                            _ => p.released(cx),
+                            _ => p.released(at(e.position), cx),
                         })
                         .ok();
                 });
                 window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
                         up.update(cx, |p, cx| {
-                            if p.press.is_some() {
-                                p.released(cx);
+                            if p.pressed() {
+                                p.released(at(e.position), cx);
                             }
                         })
                         .ok();
                     }
                 });
-                let Some(hit) = hit else { return };
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble || !hit.is_hovered(window) {
+                    if phase != DispatchPhase::Bubble {
                         return;
                     }
+                    let Some(who) = hits.iter().rev().find(|(_, hit)| hit.is_hovered(window)).map(|h| h.0) else { return };
                     match e.button {
                         MouseButton::Left if !through => {
-                            let press = Press { from: at(e.position), held: false };
+                            let press = Press { who, from: at(e.position), held: false };
                             pet.update(cx, |p, _| p.press = Some(press)).ok();
                         }
                         MouseButton::Right => {
@@ -790,33 +894,7 @@ impl Render for Pet {
             },
         )
         .size_full();
-        let by_hand = self.loaded.as_ref().and_then(|l| l.sim.game.as_ref()).is_some_and(|g| !g.auto);
-        let gauge = self.gauge.filter(|_| by_hand).map(|(x, y)| {
-            let k = GAUGE[self.options.gauge as usize];
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(gauge::SIZE.0 * k))
-                .h(px(gauge::SIZE.1 * k))
-                .occlude()
-                .track_focus(&self.focus)
-                // Keeps the app's own keys off it, as a menu does.
-                .key_context("Menu") // i18n-exempt: key context
-                .on_key_down(cx.listener(|p, e: &KeyDownEvent, _, cx| p.key(e, cx)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|p, _: &MouseDownEvent, window, cx| {
-                        // A click elsewhere took the keys from it.
-                        window.focus(&p.focus, cx);
-                        if let Some(l) = &mut p.loaded {
-                            l.sim.stop_needle();
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-        });
-        div().size_full().relative().child(layer).children(gauge).into_any_element()
+        let game = self.by_hand.then(|| self.hand_on(cx));
+        div().size_full().relative().child(layer).children(game).into_any_element()
     }
 }
