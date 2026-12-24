@@ -40,7 +40,7 @@ impl VectorApp {
             }
             return;
         }
-        if matches!(ev, Ev::Down(_) | Ev::Wheel(_)) || (matches!(ev, Ev::Move(_)) && self.bar.dragging) {
+        if matches!(ev, Ev::Down(_) | Ev::Grab(_) | Ev::Wheel(_)) || (matches!(ev, Ev::Move(_)) && self.bar.dragging) {
             self.media.borrow_mut().audio.hold_chat_transcripts();
         }
         let bar = &mut self.bar;
@@ -53,6 +53,11 @@ impl VectorApp {
                 bar.sought = y;
                 let p = bar.at(y, bar.grab);
                 self.bar_seek(p, false, cx);
+            }
+            Ev::Grab(y) => {
+                bar.grab = y - bar.thumb().1;
+                bar.sought = y;
+                bar.dragging = true;
             }
             Ev::Move(y) => {
                 if bar.dragging {
@@ -134,6 +139,7 @@ impl VectorApp {
             self.typing_fade = fade;
         }
         let Some((i, into)) = top else { return };
+        self.bar.note_skips(store.chats.seq(), &chat_id, msgs, |m| !counted(m));
         let gap = self.gap_index(&store);
         let mut j = match gap {
             Some(g) if i <= g => g,
@@ -151,10 +157,9 @@ impl VectorApp {
             drop(store);
             self.bar_rank(chat_id.to_string(), id, fresh, cx)
         } else {
-            let newer = msgs[j + 1..].iter().filter(|m| counted(m)).count();
-            let total = msgs.iter().filter(|m| counted(m)).count();
+            let len = msgs.len();
             drop(store);
-            Some((newer, total))
+            Some((self.bar.counted_in(j + 1..len), self.bar.counted_in(0..len)))
         };
         if near_end {
             self.load_newer(cx);
@@ -170,9 +175,7 @@ impl VectorApp {
         }
         self.bar.sig = Some(sig.clone());
         let Some((newer_j, total)) = rank else { return };
-        let store = self.store.borrow();
-        let Some(msgs) = store.chat(&chat_id).map(|c| &c.messages) else { return };
-        let newer = newer_j + msgs[i + 1..=j].iter().filter(|m| counted(m)).count();
+        let newer = newer_j + self.bar.counted_in(i + 1..j + 1);
         let total = total.max(1);
         let at = (total as f32 - 1. - newer as f32).max(0.) + into;
         self.bar.anchor = Some((sig.1, newer_j));
@@ -187,6 +190,11 @@ impl VectorApp {
         if fresh || self.bar.samples == 0 {
             self.bar.samples = (self.bar.samples + 1).min(SPAN_SAMPLES);
             self.bar.span += (visible - self.bar.span) / self.bar.samples as f32;
+        } else if self.bar.samples == 1 && (visible - self.bar.span).abs() > 0.01 {
+            // The chat is still settling where it opened: its one measure follows the rows.
+            self.bar.span = visible;
+            let pane = self.panes.overlay.clone();
+            window.on_next_frame(move |_, cx| crate::pane::notify_keyed(&pane, cx));
         }
         self.bar.visible = visible;
         self.bar.size = (self.bar.span / total as f32).min(1.);

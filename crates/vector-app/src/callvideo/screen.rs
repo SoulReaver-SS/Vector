@@ -1,6 +1,7 @@
 //! The screen as a picture source: what can be shared (every monitor, every window), a
 //! thumbnail of each for the picker, and a capture thread for the one chosen. X11 is read
-//! straight off the server; macOS and Windows go through `xcap`; Android lists none yet.
+//! straight off the server; macOS and Windows go through `xcap`; Android lists none yet. Wayland
+//! lets no app look for itself: there the desktop asks the person, and hands over their pick.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -8,9 +9,12 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 use web_time::Instant;
 
+use vector_core::calls::share::ShareSource;
 use vector_core::calls::wire::VideoKind;
 
 use super::yuv::I420;
+#[cfg(target_os = "linux")]
+use crate::capture::cast_linux::{self, Refused, ScreenCast};
 use super::{Capture, In, clock_us};
 
 /// The frame rate the ladder wants of the screen; the capture loop paces itself by it.
@@ -22,6 +26,19 @@ const THUMB_W: u32 = 320;
 pub enum Target {
     Monitor(u32),
     Window(u32),
+    /// Whatever the person picks in the desktop's own dialog.
+    #[cfg(target_os = "linux")]
+    Desktop,
+}
+
+impl Target {
+    /// Opening it asks the person, so it can take as long as they do.
+    pub fn asks(self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self == Target::Desktop;
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
 }
 
 pub struct Source {
@@ -29,6 +46,8 @@ pub struct Source {
     pub name: String,
     /// A small BGRA picture of it, as it looks now.
     pub thumb: Option<(u32, u32, Vec<u8>)>,
+    /// Where its sound comes from.
+    pub sound: ShareSource,
 }
 
 /// One grab: packed 4-byte pixels, BGRX or RGBA.
@@ -57,11 +76,15 @@ impl Grab {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{Grab, Target};
+    use super::{Grab, ShareSource, Target};
     use x11rb::connection::Connection;
     use x11rb::protocol::randr::ConnectionExt as _;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, Window};
     use x11rb::rust_connection::RustConnection;
+
+    pub fn wayland() -> bool {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
 
     pub struct Session {
         conn: RustConnection,
@@ -117,8 +140,20 @@ mod imp {
             read(net, utf8).or_else(|| read(AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
         }
 
+        pub fn sound_of(&self, t: Target) -> ShareSource {
+            let Target::Window(id) = t else { return ShareSource::System };
+            let pid = self
+                .atom("_NET_WM_PID")
+                .and_then(|a| self.conn.get_property(false, id, a, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok())
+                .and_then(|r| r.value32()?.next());
+            // Zero names no process, so a window that gives none gets no sound rather than everything's.
+            ShareSource::Window { id, pid: pid.unwrap_or(0) }
+        }
+
         pub fn list(&self) -> Vec<(Target, String)> {
-            let mut out: Vec<(Target, String)> = self.rects().into_iter().map(|(i, name, _)| (Target::Monitor(i), name)).collect();
+            // XWayland's root window is empty: only the windows on it have pictures.
+            let screens = if wayland() { Vec::new() } else { self.rects() };
+            let mut out: Vec<(Target, String)> = screens.into_iter().map(|(i, name, _)| (Target::Monitor(i), name)).collect();
             if out.len() == 1 {
                 out[0].1 = crate::t::call_share_entire_screen().into();
             }
@@ -143,6 +178,7 @@ mod imp {
                     let g = self.conn.get_geometry(w).map_err(err)?.reply().map_err(|_| crate::t::call_share_window_closed().to_string())?;
                     (w, (0, 0, g.width, g.height))
                 }
+                Target::Desktop => return Err(crate::t::call_share_unavailable().into()),
             };
             let img = self.conn.get_image(ImageFormat::Z_PIXMAP, drawable, x, y, w, h, !0).map_err(err)?.reply().map_err(err)?;
             let (w, h) = (w as usize, h as usize);
@@ -156,7 +192,7 @@ mod imp {
 
 #[cfg(target_os = "android")]
 mod imp {
-    use super::{Grab, Target};
+    use super::{Grab, ShareSource, Target};
 
     pub struct Session;
 
@@ -169,6 +205,10 @@ mod imp {
             Vec::new()
         }
 
+        pub fn sound_of(&self, _t: Target) -> ShareSource {
+            ShareSource::System
+        }
+
         pub fn grab(&self, _t: Target) -> Result<Grab, String> {
             Err(crate::t::call_share_unavailable().to_string())
         }
@@ -177,9 +217,42 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod imp {
-    use super::{Grab, Target};
+    use super::{Grab, ShareSource, Target};
 
     pub struct Session;
+
+    /// A Store app's window belongs to the frame host; the app, and its sound, is the child's.
+    #[cfg(windows)]
+    fn owner(id: u32, pid: u32) -> u32 {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetWindowThreadProcessId};
+        use windows::core::BOOL;
+
+        unsafe extern "system" fn other(child: HWND, found: LPARAM) -> BOOL {
+            // SAFETY: `found` is the pair below, alive for the whole enumeration.
+            let found = unsafe { &mut *(found.0 as *mut (u32, u32)) };
+            let mut pid = 0;
+            // SAFETY: a window the system just handed us.
+            unsafe { GetWindowThreadProcessId(child, Some(&mut pid)) };
+            if pid != 0 && pid != found.0 {
+                found.1 = pid;
+                return false.into();
+            }
+            true.into()
+        }
+
+        let window = HWND(id as usize as *mut _);
+        let mut class = [0u16; 64];
+        // SAFETY: reads the class name into our buffer.
+        let n = unsafe { GetClassNameW(window, &mut class) } as usize;
+        if String::from_utf16_lossy(&class[..n]) != "ApplicationFrameWindow" {
+            return pid;
+        }
+        let mut found = (pid, pid);
+        // SAFETY: the callback only runs during this call.
+        let _ = unsafe { EnumChildWindows(Some(window), Some(other), LPARAM(&mut found as *mut _ as isize)) };
+        found.1
+    }
 
     fn grab_of(img: image::RgbaImage) -> Grab {
         let (w, h) = (img.width() as usize, img.height() as usize);
@@ -217,6 +290,14 @@ mod imp {
             out
         }
 
+        pub fn sound_of(&self, t: Target) -> ShareSource {
+            let Target::Window(id) = t else { return ShareSource::System };
+            let pid = xcap::Window::all().ok().and_then(|ws| ws.into_iter().find(|w| w.id().ok() == Some(id))?.pid().ok()).unwrap_or(0);
+            #[cfg(windows)]
+            let pid = owner(id, pid);
+            ShareSource::Window { id, pid }
+        }
+
         pub fn grab(&self, t: Target) -> Result<Grab, String> {
             match t {
                 Target::Monitor(id) => {
@@ -235,15 +316,100 @@ mod imp {
 /// Everything that can be shared, each with a thumbnail. Slow (a grab apiece): call it off
 /// the UI thread.
 pub fn sources() -> Result<Vec<Source>, String> {
+    #[cfg(target_os = "linux")]
+    if imp::wayland() {
+        if cast_linux::available() {
+            return Ok(vec![Source { target: Target::Desktop, name: String::new(), thumb: None, sound: ShareSource::System }]);
+        }
+        // Without the portal, windows still on X11 are all there is.
+        return listed().ok().filter(|l| !l.is_empty()).ok_or_else(|| crate::t::call_share_needs_portal().to_string());
+    }
+    listed()
+}
+
+fn listed() -> Result<Vec<Source>, String> {
     let s = imp::Session::open()?;
     Ok(s.list()
         .into_iter()
-        .map(|(target, name)| Source { target, name, thumb: s.grab(target).ok().and_then(|g| g.thumb()) })
+        .map(|(target, name)| Source { target, name, thumb: s.grab(target).ok().and_then(|g| g.thumb()), sound: s.sound_of(target) })
         .collect())
 }
 
-/// Shares `target` until the capture is dropped; a source that disappears ends it.
-pub fn open(target: Target, to: Sender<In>) -> Result<Capture, String> {
+/// How often a picture that isn't changing is sent again: a peer who asks for a keyframe, or who
+/// saw the first one blurred, has only these to get it from.
+#[cfg(target_os = "linux")]
+const STILL_GAP: Duration = Duration::from_millis(250);
+
+/// Has the desktop ask what to share, and shares it until the capture is dropped, its window
+/// closes or the person stops it from the desktop. None when they pick nothing. Blocks until they
+/// answer.
+#[cfg(target_os = "linux")]
+fn open_chosen(to: Sender<In>) -> Result<Option<Capture>, String> {
+    let failed = |e: &dyn std::fmt::Display| {
+        log::warn!("screen share: {e}");
+        crate::t::call_screen_failed().to_string()
+    };
+    let cast = match ScreenCast::chosen() {
+        Ok(c) => c,
+        Err(Refused::Declined) => return Ok(None),
+        Err(e) => return Err(failed(&e)),
+    };
+    let mut turned = Vec::new();
+    let mut read = move |f: cast_linux::Frame| {
+        if f.turn == 0 {
+            return I420::from_rgb(f.data, f.w, f.h, f.stride, 4, f.bgr);
+        }
+        let (w, h) = f.upright(&mut turned);
+        I420::from_rgb(&turned, w, h, w * 4, 4, true)
+    };
+    // Some desktops send nothing until something on the screen moves: only a cast that ended is a
+    // failure.
+    let first = cast.next(Duration::from_secs(1), &mut read).flatten();
+    if !cast.alive() {
+        return Err(failed(&"it ended as it began")); // i18n-exempt: log only
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    crate::thread::Builder::new()
+        .name("screen".into())
+        .spawn(move || {
+            let mut pic = first.map(Arc::new);
+            loop {
+                let t0 = Instant::now();
+                if let Some(pic) = &pic
+                    && to.send(In::Frame { kind: VideoKind::Screen, pic: Arc::clone(pic), ts_us: clock_us() }).is_err()
+                {
+                    return;
+                }
+                let gap = Duration::from_secs_f32(1. / FPS.load(Ordering::Relaxed).clamp(1, 60) as f32);
+                std::thread::sleep(gap.saturating_sub(t0.elapsed()));
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(new) = cast.next(STILL_GAP.saturating_sub(gap), &mut read).flatten() {
+                    pic = Some(Arc::new(new));
+                }
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !cast.alive() {
+                    log::info!("screen share ended from outside");
+                    let _ = to.send(In::SourceLost(VideoKind::Screen));
+                    return;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Some(Capture { stop, release: None }))
+}
+
+/// Shares `target` until the capture is dropped; a source that disappears ends it. None when the
+/// person was asked and picked nothing.
+pub fn open(target: Target, to: Sender<In>) -> Result<Option<Capture>, String> {
+    #[cfg(target_os = "linux")]
+    if target == Target::Desktop {
+        return open_chosen(to);
+    }
     let first = imp::Session::open()?.grab(target)?;
     drop(first);
     let stop = Arc::new(AtomicBool::new(false));
@@ -258,7 +424,7 @@ pub fn open(target: Target, to: Sender<In>) -> Result<Capture, String> {
                 match s.grab(target) {
                     Ok(g) => {
                         failures = 0;
-                        if let Some(pic) = g.i420()
+                        if let Some(pic) = g.i420().map(Arc::new)
                             && to.send(In::Frame { kind: VideoKind::Screen, pic, ts_us: clock_us() }).is_err()
                         {
                             break;
@@ -278,5 +444,5 @@ pub fn open(target: Target, to: Sender<In>) -> Result<Capture, String> {
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(Capture { stop, release: None })
+    Ok(Some(Capture { stop, release: None }))
 }

@@ -112,7 +112,7 @@ impl Worker {
             };
             // Of the captures queued meanwhile only the newest of each track is encoded: a
             // backlog means the machine is behind, and old frames would never send in time.
-            let mut frames: [Option<(I420, u64)>; 2] = [None, None];
+            let mut frames: [Option<(Arc<I420>, u64)>; 2] = [None, None];
             let mut msgs = first.into_iter().collect::<Vec<_>>();
             while let Ok(m) = self.rx.try_recv() {
                 msgs.push(m);
@@ -125,7 +125,10 @@ impl Worker {
                     In::Capture { kind, fps, kbps } => self.start_capture(kind, fps, kbps),
                     In::Stop(kind) => {
                         self.out[kind.index()].stop();
-                        self.pics().mine[kind.index()] = None;
+                        let mut p = self.pics();
+                        let old = p.mine[kind.index()].take();
+                        p.retire(old);
+                        drop(p);
                         self.wake.ping();
                     }
                     In::SourceLost(kind) => {
@@ -143,7 +146,7 @@ impl Worker {
             }
             for (i, f) in frames.into_iter().enumerate() {
                 if let Some((pic, ts)) = f {
-                    self.on_captured(i, pic, ts);
+                    self.on_captured(i, &pic, ts);
                 }
             }
             if Instant::now() >= next_stats {
@@ -151,16 +154,10 @@ impl Worker {
                 self.stats();
             }
         }
-        let mut guard = self.pics();
-        let p = &mut *guard;
+        let mut p = self.pics();
         p.open = false;
-        for slot in p.peer.iter_mut().chain(p.mine.iter_mut()) {
-            if let Some(old) = slot.take() {
-                p.retired.push(old.image);
-            }
-        }
-        p.retired.extend(p.members.drain().map(|(_, v)| v.image));
-        drop(guard);
+        p.retire_all();
+        drop(p);
         self.wake.ping();
     }
 
@@ -220,9 +217,8 @@ impl Worker {
                         for k in KINDS {
                             if !tracks.has(k) {
                                 self.inn[k.index()].reset();
-                                if let Some(old) = p.peer[k.index()].take() {
-                                    p.retired.push(old.image);
-                                }
+                                let old = p.peer[k.index()].take();
+                                p.retire(old);
                             }
                         }
                         drop(p);
@@ -243,7 +239,7 @@ impl Worker {
         }
     }
 
-    fn on_captured(&mut self, i: usize, pic: I420, ts_us: u64) {
+    fn on_captured(&mut self, i: usize, pic: &I420, ts_us: u64) {
         if !self.out[i].is_on() {
             return;
         }
@@ -257,9 +253,8 @@ impl Worker {
             let bgra = yuv::to_bgra(y, u, v, (small.w, small.w / 2), small.w, small.h);
             if let Some(p) = Pic::new(small.w as u32, small.h as u32, bgra) {
                 let mut g = self.pics.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(old) = g.mine[i].replace(p) {
-                    g.retired.push(old.image);
-                }
+                let old = g.mine[i].replace(p);
+                g.retire(old);
                 drop(g);
                 self.wake.ping();
             }
@@ -355,9 +350,7 @@ impl Worker {
                     Some(m) => p.members.insert((m.clone(), i), pic),
                     None => p.peer[i].replace(pic),
                 };
-                if let Some(old) = old {
-                    p.retired.push(old.image);
-                }
+                p.retire(old);
                 drop(p);
                 self.wake.ping();
             }
@@ -411,6 +404,37 @@ mod tests {
         I420::from_rgb(&rgb, w, h, w * 3, 3, false).unwrap()
     }
 
+    // Only a window that draws collects what it was shown: one that never does must not leave
+    // every frame of a shared screen waiting for it.
+    #[test]
+    fn pictures_a_hidden_window_never_saw_are_not_kept_for_it() {
+        let (to_core, mut core_rx) = mpsc::channel::<Bytes>(64);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (wtx, _wrx) = futures::channel::mpsc::unbounded();
+        let pics = Arc::new(Mutex::new(Pictures::default()));
+        let mut w = Worker::new(rx, to_core, Arc::clone(&pics), Wake { tx: wtx, pending: Arc::default() });
+        w.codec = Some(VideoCodec::H264);
+        w.start_capture(VideoKind::Screen, 30, 800);
+        w.set_rate(VideoKind::Screen, Rate { kbps: 800, width: 640, height: 360, fps: 30 });
+        let mut turn = |t: usize| {
+            w.preview_at = [None, None];
+            w.on_captured(1, &gradient(640, 360, t * 4), t as u64 * 40_000);
+            while let Ok(b) = core_rx.try_recv() {
+                w.on_link(&b);
+            }
+        };
+        (0..20).for_each(&mut turn);
+        {
+            let mut p = pics.lock().unwrap();
+            assert!(p.peer[1].is_some() && p.mine[1].is_some());
+            assert_eq!(p.retired.len(), 0);
+            p.peer[1].as_mut().unwrap().show();
+            p.mine[1].as_mut().unwrap().show();
+        }
+        (20..40).for_each(&mut turn);
+        assert_eq!(pics.lock().unwrap().retired.len(), 2, "only the two it drew");
+    }
+
     #[test]
     fn our_frames_decode_back_through_the_link() {
         let (to_core, mut core_rx) = mpsc::channel::<Bytes>(64);
@@ -422,7 +446,7 @@ mod tests {
         w.start_capture(VideoKind::Camera, 30, 800);
         w.set_rate(VideoKind::Camera, Rate { kbps: 800, width: 640, height: 360, fps: 30 });
         for t in 0..10 {
-            w.on_captured(0, gradient(1280, 720, t * 4), t as u64 * 40_000);
+            w.on_captured(0, &gradient(1280, 720, t * 4), t as u64 * 40_000);
         }
         let mut sent = Vec::new();
         while let Ok(b) = core_rx.try_recv() {
@@ -442,7 +466,7 @@ mod tests {
         // A bitrate step on the same rung size carries on from the running encoder.
         w.set_rate(VideoKind::Camera, Rate { kbps: 500, width: 640, height: 360, fps: 24 });
         for t in 10..20 {
-            w.on_captured(0, gradient(1280, 720, t * 4), t as u64 * 45_000);
+            w.on_captured(0, &gradient(1280, 720, t * 4), t as u64 * 45_000);
         }
         let mut after = 0;
         while let Ok(b) = core_rx.try_recv() {

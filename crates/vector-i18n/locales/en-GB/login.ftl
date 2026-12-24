@@ -61,6 +61,7 @@ login-protect-failed = Couldn't Protect Your Data
 login-protect-failed-text = Vector couldn't move your keys into this device's keychain, so nothing changed and Vector works as before.<br><br>Please copy your logs and send them to the Vector developers so we can fix it.
 login-device-key-lost = Can't Open This Account
 login-device-key-lost-text = This account's data is sealed with a key kept in your system's keychain, and the keychain no longer has it. This happens after a keychain reset, or when Vector's folder came from another computer.<br><br>Try again, or start afresh: this removes the account's data from this device so you can sign in again with your private key. Your messages come back from relays.
+login-device-keychain-unreachable-text = This account's data is sealed with a key kept in your system's keychain, and Vector couldn't reach it. Your data is safe.<br><br>Make sure your keychain is running and unlocked, then try again. If that doesn't help, quit Vector and open it again.
 login-device-key-lost-afresh = Start Afresh
 login-device-key-lost-retry = Try Again
 login-enter-pin = Enter Your Decryption Pin
@@ -130,6 +131,8 @@ login-methods-title = Ways to Sign In
 # <b> is bold, <br> a line break. The three names match login-method-qr, -key and -signer.
 login-methods-text = <b>QR Code</b><br>Use a device you're already signed in on. There, open Settings and choose Sign in on Another Device, then scan the code this device shows or type it in. Both devices confirm a number, so your keys pass between them without anyone else being able to read them.<br><br><b>Private Key</b><br>Paste your nsec or type your seed phrase. Good when you have your key backed up and no other device to hand.<br><br><b>Remote Signer</b><br>Keep your key in a signer app such as Amber or nsec.app, which approves what Vector signs. Paste its bunker:// link, or pair it by scanning the code Vector shows.
 login-loading-error = Loading Error
+# A toast shown when reading the account from disk failed and Vector is trying again.
+login-load-retrying = Couldn't load your chats yet. Trying again…
 login-signer-open-title = Approve in your signer
 # <br> is a line break; $link is the page's address, shown as code.
 login-signer-open-text = Your signer asked you to open this page. It opens in your browser, outside your private network.<br><code>{ $link }</code>

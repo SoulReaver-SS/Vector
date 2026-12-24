@@ -6,12 +6,15 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use gpui::{MediaFrame, MediaLayer, Scene};
 use gpui_wgpu::WgpuRenderer;
-use gpui_wgpu::hardware_buffers::{self, Handoff, Target};
+use gpui_wgpu::hardware_buffers::gl::GpuWait;
+use gpui_wgpu::hardware_buffers::{self, Done, Handoff, Target};
 use ndk_sys::{AHardwareBuffer, AHardwareBuffer_Desc, ANativeWindow, ARect};
 
 type Sc = c_void;
@@ -70,6 +73,7 @@ fn api() -> Option<&'static Api> {
     .as_ref()
 }
 
+const BUFFERS: usize = 4;
 const FORMAT_RGBA8: u32 = 1;
 const USAGE_CPU_WRITE_OFTEN: u64 = 3 << 4;
 const USAGE_GPU_SAMPLED: u64 = 1 << 8;
@@ -193,6 +197,8 @@ pub(crate) struct Surfaces {
     tally: Arc<Mutex<Tally>>,
     /// Frames drawn, so a buffer's age is known: it redraws only what changed since.
     drawn: u64,
+    /// Started by the first frame that has to be waited for.
+    presenter: Option<Presenter>,
 }
 
 struct Completion {
@@ -232,6 +238,44 @@ unsafe extern "C" fn completed(context: *mut c_void, stats: *mut Stats) {
     t.latched += 1;
     t.latch_ns += latency;
     t.latch_max_ns = t.latch_max_ns.max(latency);
+}
+
+/// A window frame the GPU is still drawing: its transaction, applied once it is through.
+struct Pending {
+    wait: GpuWait,
+    txn: *mut Txn,
+    completion: Completion,
+    /// Surfaces the transaction takes off screen.
+    gone: Vec<Layer>,
+}
+
+// SAFETY: the transaction, surfaces and buffers it names belong to no thread.
+unsafe impl Send for Pending {}
+
+/// The thread that shows pending frames, in the order they were drawn.
+struct Presenter {
+    frames: Sender<Pending>,
+    thread: JoinHandle<()>,
+}
+
+impl Presenter {
+    fn new(api: &'static Api) -> Option<Self> {
+        let (frames, pending) = channel::<Pending>();
+        let thread = std::thread::Builder::new()
+            .name("gpui-present".into())
+            .spawn(move || {
+                for p in pending {
+                    p.wait.wait();
+                    // SAFETY: the live transaction the drawing thread built and gave up.
+                    unsafe { apply(api, p.txn, Completion { submitted: Instant::now(), ..p.completion }) };
+                    for layer in p.gone {
+                        release_layer(api, layer);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { frames, thread })
+    }
 }
 
 /// Applies a transaction, with `completion` told when it is done.
@@ -277,8 +321,11 @@ impl Surfaces {
             swap: picture_swap(),
             tally: Arc::default(),
             drawn: 0,
+            presenter: None,
         };
-        for _ in 0..3 {
+        // One on screen, one with the compositor, one the GPU is drawing and one to draw next: with
+        // three, a GE8300 scrolling media waited for a buffer and missed every third refresh.
+        for _ in 0..BUFFERS {
             let buffer = allocate(width, height, USAGE_GPU_COLOR_OUTPUT | USAGE_GPU_SAMPLED | USAGE_COMPOSER_OVERLAY);
             let Some(buffer) = buffer else {
                 handoff.destroy(device, this.slots.drain(..).map(|s| s.target));
@@ -313,7 +360,7 @@ impl Surfaces {
             (api.txn_apply)(t);
             (api.txn_delete)(t);
         }
-        log::info!("surfaces: 3 buffers of {width}x{height} {format:?} imported in {:?}", started.elapsed());
+        log::info!("surfaces: {BUFFERS} buffers of {width}x{height} {format:?} imported in {:?}", started.elapsed());
         Some(this)
     }
 
@@ -347,16 +394,24 @@ impl Surfaces {
         let rendered = Instant::now();
         self.drawn += 1;
         slot.drawn = Some(self.drawn);
-        let Some(fence) = handoff.release(&self.device, &mut slot.target) else {
+        let Some(done) = handoff.release(&self.device, &mut slot.target) else {
             return false;
         };
         slot.hold.take();
         let previous = self.shown.replace(ix).map(|p| self.slots[p].hold.clone());
         let api = self.api;
+        let (fence, wait) = match done {
+            Done::Fence(fence) => (fence.into_raw_fd(), None),
+            Done::Ready => (-1, None),
+            Done::Later(wait) => (-1, Some(wait)),
+        };
+        if wait.is_some() && self.presenter.is_none() {
+            self.presenter = Presenter::new(api);
+        }
         // SAFETY: a transaction on our own surfaces; the fence's ownership passes to it.
-        unsafe {
+        let t = unsafe {
             let t = (api.txn_create)();
-            (api.set_buffer)(t, self.main, self.slots[ix].buffer, fence.into_raw_fd());
+            (api.set_buffer)(t, self.main, self.slots[ix].buffer, fence);
             if std::mem::take(&mut self.moved) {
                 for layer in self.layers.values_mut() {
                     if let Some((src, dst)) = &layer.geometry {
@@ -368,10 +423,25 @@ impl Surfaces {
                     (api.reparent)(t, layer.sc, std::ptr::null_mut());
                 }
             }
-            apply(api, t, Completion { submitted: Instant::now(), sc: self.main, previous, tally: Some(self.tally.clone()) });
-        }
-        for layer in self.gone.drain(..) {
-            release_layer(api, layer);
+            t
+        };
+        let completion = Completion { submitted: Instant::now(), sc: self.main, previous, tally: Some(self.tally.clone()) };
+        let gone: Vec<Layer> = self.gone.drain(..).collect();
+        match (wait, &self.presenter) {
+            (Some(wait), Some(presenter)) => {
+                // Its receiver lives as long as the sender does.
+                let _ = presenter.frames.send(Pending { wait, txn: t, completion, gone });
+            }
+            (wait, _) => {
+                if let Some(wait) = wait {
+                    wait.wait();
+                }
+                // SAFETY: the transaction built above.
+                unsafe { apply(api, t, completion) };
+                for layer in gone {
+                    release_layer(api, layer);
+                }
+            }
         }
         self.next = (self.next + 1) % self.slots.len();
         let took = started.elapsed();
@@ -554,6 +624,11 @@ fn log_tally(t: &mut Tally) {
 impl Drop for Surfaces {
     fn drop(&mut self) {
         let api = self.api;
+        // Every pending frame is shown before its surfaces go.
+        if let Some(Presenter { frames, thread }) = self.presenter.take() {
+            drop(frames);
+            let _ = thread.join();
+        }
         let layers: Vec<Layer> = self.layers.drain().map(|(_, l)| l).chain(self.gone.drain(..)).collect();
         // SAFETY: our surfaces, taken off screen before they are released.
         unsafe {

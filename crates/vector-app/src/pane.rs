@@ -171,4 +171,359 @@ mod tests {
         areas.sort_by_key(|a| *a as u8);
         assert_eq!(areas, [WindowControlArea::Drag, WindowControlArea::Close]);
     }
+
+    struct Draft(String);
+
+    impl Render for Draft {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    // Each keystroke retires a layout as long as the whole draft.
+    #[gpui::test]
+    fn typing_a_long_draft_holds_a_bounded_amount_of_shaped_text(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, _| Draft("a longish draft ".repeat(200)));
+        for _ in 0..400 {
+            window
+                .update(cx, |draft, _, cx| {
+                    draft.0.push('x');
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+        let (lines, bytes) = window.update(cx, |_, window, _| window.text_system().layout_census()).unwrap();
+        assert!(lines > 20, "recent layouts stay for reuse: {lines}");
+        assert!(bytes < 9 << 20, "{lines} layouts hold {} KB", bytes >> 10);
+    }
+
+    struct Shown(Option<std::sync::Arc<gpui::RenderImage>>);
+
+    impl Render for Shown {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(self.0.clone().map(|i| gpui::img(gpui::ImageSource::Render(i)).size(px(20.))))
+        }
+    }
+
+    // Nothing draws after a viewer closes: its picture must not wait for the next frame.
+    #[gpui::test]
+    fn a_window_at_rest_gives_back_a_closed_pictures_tiles(cx: &mut gpui::TestAppContext) {
+        let picture = |side| std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(side, side))]));
+        let (dropped, stale) = (picture(4), picture(8));
+        let window = cx.add_window(|_, _| Shown(Some(dropped.clone())));
+        let show = |cx: &mut gpui::TestAppContext, image: Option<_>| {
+            window.update(cx, |v, _, cx| { v.0 = image; cx.notify(); }).unwrap();
+            cx.run_until_parked();
+        };
+        show(cx, Some(dropped.clone()));
+        window.update(cx, |_, window, _| {
+            window.drop_image(dropped.clone()).unwrap();
+            window.release_unseen_tiles();
+            assert!(window.has_image_atlas_entry(&dropped), "still on screen");
+        }).unwrap();
+        show(cx, Some(stale.clone()));
+        show(cx, None);
+        std::thread::sleep(std::time::Duration::from_millis(5100));
+        window.update(cx, |_, window, _| {
+            assert!(window.has_image_atlas_entry(&dropped) && window.has_image_atlas_entry(&stale));
+            window.release_unseen_tiles();
+            assert!(!window.has_image_atlas_entry(&dropped));
+            assert!(!window.has_image_atlas_entry(&stale));
+        }).unwrap();
+    }
+
+    struct ScrolledPicture {
+        live: gpui::LiveImage,
+        top: f32,
+        built: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Render for ScrolledPicture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (live, built) = (self.live.clone(), self.built.clone());
+            let row = StyleRefinement::default().w(px(100.)).h(px(100.));
+            let row = gpui::keyed("row", 0, row, move |_, _| {
+                built.set(built.get() + 1);
+                let picture = gpui::canvas(|_, _, _| {}, move |b, _, window, _| {
+                    let _ = window.paint_live_image(b, Default::default(), live);
+                });
+                div().size_full().pt(px(60.)).child(picture.size(px(20.))).into_any_element()
+            });
+            // Clear of the pointer at the origin: a row under it is rebuilt rather than replayed.
+            div().ml(px(20.)).size(px(100.)).overflow_hidden().child(div().relative().top(px(self.top)).child(row))
+        }
+    }
+
+    // A replayed row paints nothing anew: what it drew while clipped must still be steppable.
+    #[gpui::test]
+    fn a_picture_first_painted_clipped_is_shown_once_replayed_into_view(cx: &mut gpui::TestAppContext) {
+        let frame = gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(4, 4))]);
+        let live: gpui::LiveImage = std::rc::Rc::new(std::cell::RefCell::new(std::sync::Arc::new(frame)));
+        let shown = live.clone();
+        let built = std::rc::Rc::new(std::cell::Cell::new(0));
+        let builds = built.clone();
+        let (view, cx) = cx.add_window_view(|_, _| ScrolledPicture { live, top: 60., built });
+        // As the app draws its root.
+        cx.update(|window, _| window.cache_root(true));
+        for _ in 0..2 {
+            view.update(cx, |_, cx| {
+                let id = cx.entity_id();
+                cx.notify_motion(id);
+            });
+            cx.run_until_parked();
+        }
+        assert!(!cx.update(|window, _| window.live_shown(&shown)));
+        let before = builds.get();
+        // As a scroll asks: only the position changed, so the row replays where it now sits.
+        view.update(cx, |view, cx| {
+            view.top = 0.;
+            let id = cx.entity_id();
+            cx.notify_motion(id);
+        });
+        cx.run_until_parked();
+        assert_eq!(builds.get(), before, "the row was rebuilt, not replayed");
+        assert!(cx.update(|window, _| window.live_shown(&shown)));
+    }
+
+    #[derive(Clone)]
+    enum Late {}
+
+    impl gpui::Asset for Late {
+        type Source = u8;
+        type Output = ();
+        fn load(_: u8, cx: &mut gpui::App) -> impl std::future::Future<Output = ()> + Send + 'static {
+            cx.background_executor().timer(std::time::Duration::from_secs(1))
+        }
+    }
+
+    /// Two rows, the first waiting on something still loading.
+    struct Rows(std::rc::Rc<std::cell::Cell<[u32; 2]>>);
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let row = |i: usize| {
+                let built = self.0.clone();
+                let size = StyleRefinement::default().w(px(50.)).h(px(20.));
+                gpui::keyed(("row", i), 0, size, move |window, cx| {
+                    let mut n = built.get();
+                    n[i] += 1;
+                    built.set(n);
+                    let ready = i == 1 || window.use_asset::<Late>(&0, cx).is_some();
+                    div().size_full().when(ready, |d| d.bg(gpui::red())).into_any_element()
+                })
+            };
+            // Clear of the pointer at the origin: a row under it is rebuilt rather than replayed.
+            div().size_full().pl(px(20.)).child(row(0)).child(row(1))
+        }
+    }
+
+    /// A pane at a place its root moves it to.
+    struct Holder {
+        rows: Entity<Rows>,
+        slides: bool,
+        renders: u32,
+    }
+
+    impl Render for Holder {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            if self.slides {
+                window.request_slide_frame();
+            }
+            div().size_full().child(AnyView::from(self.rows.clone()).cached(StyleRefinement::default().size_full()))
+        }
+    }
+
+    fn held(cx: &mut gpui::TestAppContext, slides: bool) -> (std::rc::Rc<std::cell::Cell<[u32; 2]>>, Entity<Holder>, &mut gpui::VisualTestContext) {
+        let built = std::rc::Rc::new(std::cell::Cell::new([0; 2]));
+        let rows = built.clone();
+        let (holder, cx) = cx.add_window_view(|_, cx| Holder { rows: cx.new(|_| Rows(rows)), slides, renders: 0 });
+        cx.update(|window, _| window.cache_root(true));
+        cx.run_until_parked();
+        (built, holder, cx)
+    }
+
+    #[gpui::test]
+    fn only_the_row_waiting_on_a_load_is_built_again_when_it_lands(cx: &mut gpui::TestAppContext) {
+        let (built, _, cx) = held(cx, false);
+        let red = |cx: &mut gpui::VisualTestContext| cx.update(|window, _| window.painted_quads().len());
+        let (before, shown) = (built.get(), red(cx));
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(red(cx), shown + 1, "the row still shows without it");
+        assert_eq!(built.get(), [before[0] + 1, before[1]]);
+    }
+
+    #[gpui::test]
+    fn a_root_that_slides_its_panes_leaves_their_drawing(cx: &mut gpui::TestAppContext) {
+        let (built, holder, cx) = held(cx, true);
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let (before, renders) = (built.get(), holder.read_with(cx, |h, _| h.renders));
+        for _ in 0..3 {
+            cx.update(|window, cx| window.run_next_frame_callbacks(cx));
+            cx.run_until_parked();
+        }
+        assert!(holder.read_with(cx, |h, _| h.renders) >= renders + 3, "a slide asks for its next frame");
+        assert_eq!(built.get(), before);
+        holder.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_ne!(built.get(), before, "a change of the root still reaches them");
+    }
+
+    /// A pane that notes the pointer over it.
+    struct Lit(std::rc::Rc<std::cell::Cell<bool>>);
+
+    impl Render for Lit {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let lit = self.0.clone();
+            div().id("lit").size_full().on_hover(move |on, _, _| lit.set(*on))
+        }
+    }
+
+    struct Slider {
+        lit: Entity<Lit>,
+        left: f32,
+    }
+
+    impl Render for Slider {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            if self.left > 0. {
+                self.left -= 100.;
+                window.request_slide_frame();
+            }
+            let pane = AnyView::from(self.lit.clone()).cached(StyleRefinement::default().w(px(100.)).h(px(100.))).slides();
+            div().size_full().child(div().absolute().left(px(self.left)).child(pane))
+        }
+    }
+
+    #[gpui::test]
+    fn a_pane_that_slides_under_a_still_pointer_is_lit_where_it_stops(cx: &mut gpui::TestAppContext) {
+        let lit = std::rc::Rc::new(std::cell::Cell::new(false));
+        let noted = lit.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| Slider { lit: cx.new(|_| Lit(noted)), left: 0. });
+        cx.update(|window, _| window.cache_root(true));
+        view.update(cx, |v, cx| {
+            v.left = 500.;
+            cx.notify();
+        });
+        cx.simulate_mouse_move(gpui::point(px(50.), px(50.)), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(!lit.get());
+        for _ in 0..7 {
+            cx.update(|window, cx| window.run_next_frame_callbacks(cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.left), 0.);
+        assert!(lit.get());
+    }
+
+    /// A spinner on a window-wide background, in a row that moves.
+    struct Turning {
+        top: f32,
+        built: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Render for Turning {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let built = self.built.clone();
+            let row = StyleRefinement::default().w(px(100.)).h(px(40.));
+            let row = gpui::keyed("row", 0, row, move |_, _| {
+                built.set(built.get() + 1);
+                let ring = crate::attachments::spinner(20., 2., 1., 0.3, gpui::white(), gpui::black());
+                div().size_full().child(ring).into_any_element()
+            });
+            div().size_full().bg(gpui::blue()).pl(px(20.)).child(div().relative().top(px(self.top)).child(row))
+        }
+    }
+
+    // A turning spinner presents the frame again; it must not build, lay out or paint one.
+    #[gpui::test]
+    fn a_spinner_turns_without_a_redraw_and_follows_its_row(cx: &mut gpui::TestAppContext) {
+        let built = std::rc::Rc::new(std::cell::Cell::new(0));
+        let builds = built.clone();
+        let (view, cx) = cx.add_window_view(|_, _| Turning { top: 0., built });
+        cx.update(|window, _| window.cache_root(true));
+        let ring = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| {
+                let path = &window.rendered_scene().paths[0];
+                (path.bounds.origin.y.0, path.vertices.iter().map(|v| (v.xy_position.x.0, v.xy_position.y.0)).collect::<Vec<_>>())
+            })
+        };
+        let turn = |cx: &mut gpui::VisualTestContext| {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            cx.update(|window, cx| window.run_next_frame_callbacks(cx));
+        };
+        let motion = |cx: &mut gpui::VisualTestContext, top: f32| {
+            view.update(cx, |view, cx| {
+                view.top = top;
+                let id = cx.entity_id();
+                cx.notify_motion(id);
+            });
+            cx.run_until_parked();
+        };
+        motion(cx, 0.);
+        motion(cx, 0.);
+        let (before, first) = (builds.get(), ring(cx));
+        for _ in 0..2 {
+            let still = ring(cx);
+            turn(cx);
+            assert_ne!(ring(cx).1, still.1, "the spinner stopped");
+        }
+        assert_eq!(builds.get(), before);
+        motion(cx, 50.);
+        turn(cx);
+        let (y, points) = ring(cx);
+        assert_eq!(builds.get(), before, "the row was rebuilt, not replayed");
+        assert!(y > first.0, "the spinner stayed behind its row");
+        assert!(points.iter().all(|p| p.1 >= y - 1.), "the turned ring was drawn where its row used to be");
+    }
+
+    struct Fills(fn() -> gpui::Div);
+
+    impl Render for Fills {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(gpui::blue()).child((self.0)())
+        }
+    }
+
+    #[gpui::test]
+    fn a_window_wide_background_is_the_clear_not_a_quad(cx: &mut gpui::TestAppContext) {
+        let shown = |cx: &mut gpui::TestAppContext, fills: fn() -> gpui::Div| {
+            let window = cx.add_window(|_, _| Fills(fills));
+            cx.run_until_parked();
+            window.update(cx, |_, window, _| (window.rendered_scene().base, window.painted_quads().len())).unwrap()
+        };
+        assert_eq!(shown(cx, div), (Some(gpui::blue()), 0));
+        assert_eq!(shown(cx, || div().size(px(50.)).bg(gpui::red())), (Some(gpui::blue()), 1));
+    }
+
+    #[gpui::test]
+    fn only_quads_no_corner_or_fade_reaches_take_the_plain_shader(cx: &mut gpui::TestAppContext) {
+        use gpui::Shading::*;
+        let kinds = |cx: &mut gpui::TestAppContext, fills: fn() -> gpui::Div| {
+            let window = cx.add_window(|_, _| Fills(fills));
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, _| {
+                    let scene = window.rendered_scene();
+                    scene.quad_runs(0..scene.quads.len()).iter().map(|(shading, _)| *shading).collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        fn fill(color: gpui::Hsla) -> gpui::Div {
+            div().size(px(200.)).flex_shrink_0().bg(color)
+        }
+        fn clip(inset: f32) -> gpui::Div {
+            div().size(px(300.)).flex_shrink_0().rounded(px(8.)).overflow_hidden().p(px(inset)).child(fill(gpui::red()))
+        }
+        assert_eq!(kinds(cx, || fill(gpui::red())), [Opaque]);
+        assert_eq!(kinds(cx, || fill(gpui::red().opacity(0.5))), [Plain]);
+        assert_eq!(kinds(cx, || fill(gpui::red()).rounded(px(4.))), [Full]);
+        assert_eq!(kinds(cx, || fill(gpui::red()).border_1().border_color(gpui::white())), [Opaque, Full], "the fill inside its border");
+        assert_eq!(kinds(cx, || div().size(px(10.)).bg(gpui::red())), [Full], "too small to be worth a switch");
+        assert_eq!(kinds(cx, || clip(0.)), [Full], "the clip's corner cuts it");
+        assert_eq!(kinds(cx, || clip(20.)), [Opaque]);
+    }
 }

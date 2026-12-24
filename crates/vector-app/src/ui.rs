@@ -33,6 +33,7 @@ use chrono::TimeZone;
 
 /// Where the call pill was dragged, as a device setting.
 const PILL_POS_KEY: &str = "call_pill_pos";
+const SHARE_SOUND: &str = "share_window_audio";
 /// The title strip; Android has none, so what hangs under it starts at the top.
 pub(crate) const CHROME_H: f32 = if cfg!(any(target_os = "android", target_family = "wasm")) { 0. } else { 32. };
 pub(crate) const RAIL_W: f32 = 201.;
@@ -730,6 +731,7 @@ enum PopupAct {
     CopyLogs,
     /// The keystore no longer opens this account: start it afresh, or try again (cancel).
     DeviceKeyLost(String),
+    DeviceKeyUnreachable,
     /// The offer of Run in Background after sign-in.
     #[cfg(target_os = "android")]
     Background,
@@ -873,6 +875,7 @@ mod soundcloud_ops;
 mod miniapps_ops;
 #[path = "ui_overlay.rs"]
 mod overlay_ops;
+pub(crate) use overlay_ops::{RosterFace, weak_dot};
 #[path = "ui_nexus.rs"]
 mod nexus_ops;
 #[path = "ui_hub.rs"]
@@ -1629,18 +1632,18 @@ impl VectorApp {
             let _ = window.drop_image(old);
         }
         self.call_seen = crate::call::Seen {
-            peer: std::array::from_fn(|k| p.peer[k].as_ref().map(|x| (x.image.clone(), x.w, x.h))),
-            mine: std::array::from_fn(|k| p.mine[k].as_ref().map(|x| x.image.clone())),
+            peer: std::array::from_fn(|k| p.peer[k].as_mut().map(|x| (x.show(), x.w, x.h))),
+            mine: std::array::from_fn(|k| p.mine[k].as_mut().map(|x| x.show())),
             dec_fps: p.dec_fps,
             can_send: self.call.peer_decodes,
         };
         self.voice_seen = crate::voice::Seen {
             members: p
                 .members
-                .iter()
-                .map(|(k, v)| (k.clone(), v.image.clone()))
+                .iter_mut()
+                .map(|(k, v)| (k.clone(), v.show()))
                 .collect(),
-            mine: std::array::from_fn(|k| p.mine[k].as_ref().map(|x| x.image.clone())),
+            mine: std::array::from_fn(|k| p.mine[k].as_mut().map(|x| x.show())),
         };
     }
 
@@ -3942,6 +3945,15 @@ impl VectorApp {
                             p.cancel = Some(t::dialog_cancel());
                             this.popup = Some((p, PopupAct::CopyLogs));
                         }
+                    }
+                    Err(e) if vector_core::device_key::is_unreachable(&e) => {
+                        log::error!("unlock failed: {e}");
+                        this.show_login(None, window, cx);
+                        let mut p = kit::Popup::notice(t::login_device_key_lost());
+                        p.icon = None;
+                        p.text = Some(t::login_device_keychain_unreachable_text());
+                        p.confirm = t::login_device_key_lost_retry();
+                        this.popup = Some((p, PopupAct::DeviceKeyUnreachable));
                     }
                     Err(e) if vector_core::device_key::is_key_lost(&e) => {
                         log::error!("unlock failed: {e}");
@@ -6696,7 +6708,7 @@ impl VectorApp {
             (false, None) => return None,
         };
         if fade < 1. {
-            window.request_animation_frame();
+            window.request_slide_frame();
         }
         let el = gpui::zoom(self.emoji_picker.clone()).shift_rel(0., 1. - slide).opacity(fade);
         let el = gpui::pass_through(el, !open).into_any_element();
@@ -7207,7 +7219,9 @@ impl VectorApp {
     /// next frame, so a 30 fps clip redraws 30 times a second whatever the display's rate.
     fn clip_wake(&self, due: std::time::Duration, window: &mut Window, cx: &mut Context<Self>) {
         if due <= std::time::Duration::from_millis(6) {
-            window.request_animation_frame();
+            window.request_slide_frame();
+            window.request_animation_frame_for(self.panes.timeline.entity_id());
+            window.request_animation_frame_for(self.panes.forum.entity_id());
             return;
         }
         let at = web_time::Instant::now() + due;
@@ -7299,9 +7313,27 @@ impl VectorApp {
             let spec = spec.clone();
             media.videos.act(&att, Some(spec), crate::video::Act::Toggle);
         }
+        let in_timeline = self.clips_in_timeline(&media);
         drop(media);
-        self.refresh_rows(false);
-        cx.notify();
+        match self.attachment_row(&att).filter(|_| in_timeline) {
+            Some(row) => {
+                self.timeline.remeasure_items(row..row + 1);
+                crate::pane::notify(&self.panes.timeline, cx);
+            }
+            None => {
+                self.refresh_rows(false);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The open chat's row showing attachment `att`.
+    fn attachment_row(&self, att: &str) -> Option<usize> {
+        let store = self.store.borrow();
+        let chat = store.chat(self.open.as_deref()?)?;
+        self.rows.iter().position(|r| {
+            matches!(r, Row::Message { index, .. } if chat.messages.get(*index).is_some_and(|m| m.attachments.iter().any(|a| a.id == att)))
+        })
     }
 
     fn audio_work(&mut self, work: Vec<crate::audio::Work>, cx: &mut Context<Self>) {
@@ -7506,13 +7538,13 @@ impl VectorApp {
         }
     }
 
-    /// Mini App cards' summaries and document names, as their instances last stored them.
+    /// Mini App cards' document names, as their instances last stored them.
     fn read_cards(&mut self, topics: Vec<String>, cx: &mut Context<Self>) {
         let rx = backend::run(async move {
             topics
                 .into_iter()
                 .filter_map(|t| vector_core::db::xdc_state::instance(&t).ok().flatten())
-                .map(|i| (i.topic, i.summary, i.document))
+                .map(|i| (i.topic, i.document))
                 .collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
@@ -7520,10 +7552,10 @@ impl VectorApp {
             this.update(cx, |this, cx| {
                 let mut media = this.media.borrow_mut();
                 let mut changed = false;
-                for (topic, summary, document) in cards {
+                for (topic, document) in cards {
                     let live = media.xdc_live.entry(topic).or_default();
-                    changed |= live.summary != summary || live.document != document;
-                    (live.summary, live.document) = (summary, document);
+                    changed |= live.document != document;
+                    live.document = document;
                 }
                 drop(media);
                 if changed {
@@ -7850,6 +7882,9 @@ impl VectorApp {
             }
             return;
         }
+        if let PopupAct::DeviceKeyUnreachable = act {
+            return if yes { self.reboot(window, cx) } else {};
+        }
         if let PopupAct::DeviceKeyLost(npub) = act {
             if !yes {
                 return self.reboot(window, cx);
@@ -7885,7 +7920,7 @@ impl VectorApp {
         match act {
             PopupAct::Notice | PopupAct::LogoutUnsecured => {}
             PopupAct::CopyLogs => self.copy_logs(cx),
-            PopupAct::DeviceKeyLost(_) => {}
+            PopupAct::DeviceKeyLost(_) | PopupAct::DeviceKeyUnreachable => {}
             #[cfg(target_os = "android")]
             PopupAct::Background => {}
             #[cfg(any(target_os = "android", target_family = "wasm"))]
@@ -8652,7 +8687,7 @@ impl VectorApp {
             s.narrow = f32::from(window.viewport_size().width) <= 600.;
             s.phone = f32::from(window.viewport_size().width) <= 520.;
             if s.slim_geo.borrow_mut().step(&s.slim_scroll) {
-                window.request_animation_frame();
+                window.request_animation_frame_for(self.panes.settings.entity_id());
             }
         }
         if let Some(s) = self.settings.as_mut()
@@ -8663,8 +8698,16 @@ impl VectorApp {
         }
         self.bar_update(window, cx);
         self.video_tick(window, cx);
-        if self.media.borrow_mut().audio.tick() || self.rec.animating() {
-            window.request_animation_frame();
+        let audio = self.media.borrow_mut().audio.tick();
+        if audio || self.rec.animating() {
+            // The recorder and pinned players are the chat's own; players also stand in rows, and popped out.
+            for view in [cx.entity_id(), self.panes.chat.entity_id()] {
+                window.request_rerender_frame(view);
+            }
+            window.request_animation_frame_for(self.panes.forum.entity_id());
+        }
+        if audio {
+            window.request_animation_frame_for(self.panes.timeline.entity_id());
         }
         {
             let tl = self.timeline.clone();
@@ -8708,7 +8751,7 @@ impl VectorApp {
                     self.timeline.remeasure_items(*ix..*ix + 1);
                 }
                 if !rows.is_empty() {
-                    crate::pane::notify(&self.panes.timeline, cx);
+                    crate::pane::notify_keyed(&self.panes.timeline, cx);
                 }
             }
             // A clip in the chat ticks in the timeline pane, so its frames redraw it alone.
@@ -8768,8 +8811,11 @@ impl VectorApp {
             }
         }
         self.revoke_outlived_archives();
-        if self.mini_animating() || self.archive.animating() || self.nexus.as_ref().is_some_and(|n| n.animating()) {
-            window.request_animation_frame();
+        if self.mini_animating() || self.nexus.as_ref().is_some_and(|n| n.animating()) {
+            window.request_slide_frame();
+        }
+        if self.archive.animating() {
+            window.request_animation_frame_for(self.panes.side.entity_id());
         }
         match self.rec.due() {
             Some(crate::recorder::Due::Locked) => self.rec.locked(),
@@ -8880,9 +8926,7 @@ impl VectorApp {
             // before layout, a list following its tail places them past the end.
             let me = cx.entity().downgrade();
             window.after_each_prepaint(move |window, cx| {
-                if kit::easing() {
-                    window.request_refresh_frame();
-                }
+                kit::easing_elsewhere(window);
                 let due = me.update(cx, |app, _| std::mem::take(&mut app.translate_auto_due)).unwrap_or(false);
                 if due {
                     let me = me.clone();
@@ -9055,10 +9099,12 @@ impl VectorApp {
         }
         let store = self.store.clone();
         let store = store.borrow();
-        let no_messages = !store
-            .chats
-            .iter()
-            .any(|c| store.listed(c) && !store.is_request(c));
+        // Nothing is known to be empty until the account has loaded.
+        let no_messages = self.booted
+            && !store
+                .chats
+                .iter()
+                .any(|c| store.listed(c) && !store.is_request(c));
         if no_messages != self.viktor.is_some() {
             self.viktor = no_messages.then(|| {
                 static GREETED: std::sync::atomic::AtomicBool =
@@ -9145,7 +9191,7 @@ impl VectorApp {
             .children(self.processing.clone().map(|t| gpui::deferred(kit::processing(t)).with_priority(16)))
             .children(self.rekey.as_ref().map(|r| {
                 if r.animating() {
-                    window.request_animation_frame();
+                    window.request_slide_frame();
                 }
                 gpui::deferred(crate::rekey::view(r)).with_priority(16)
             }))
@@ -9342,7 +9388,7 @@ impl VectorApp {
                                 );
                                 div().flex_1().min_w_0().h_full().flex().relative().child(el).child(veil).into_any_element()
                             }
-                            (None, None) => empty_pane(self.viktor.clone(), self.on_community_act(cx)).into_any_element(),
+                            (None, None) => empty_pane(self.viktor.clone(), self.booted, self.on_community_act(cx)).into_any_element(),
                         })
                     })
                     .children(
@@ -9414,7 +9460,7 @@ impl VectorApp {
                 self.badge_card.as_ref()
             }.map(|card| {
                 if card.shown().1 {
-                    window.request_animation_frame();
+                    window.request_slide_frame();
                 }
                 // Laid out afresh (opening, a resize): the planes turn about where it now is.
                 self.arm_badge(window, cx);
@@ -10823,6 +10869,8 @@ fn chat_list(
     let has_archive = rows.first() == Some(&chatlist_ops::Row::Archive) || ids.iter().any(|&i| store.is_archived(&store.chats[i]));
     let empty = if !ids.is_empty() || !invites.is_empty() {
         None
+    } else if !app.booted {
+        Some(loading_rows().into_any_element())
     } else if requests {
         // .cc-empty
         Some(
@@ -10999,6 +11047,25 @@ fn chat_list(
 
 /// `.chatlist-get-started`: the empty list's first step, which rides the New Chat button.
 /// `width` is the card's own: its second line shows from 290px, as the container query does.
+/// Chat rows' places while the account loads.
+fn loading_rows() -> gpui::Div {
+    div().flex().flex_col().gap(px(14.)).pt(px(8.)).px(px(10.)).children([150., 110., 170., 90., 130.].map(|w| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(kit::skeleton(20.).size(px(40.)).flex_shrink_0())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .child(kit::skeleton(5.).w(px(w * 0.6)).h(px(10.)))
+                    .child(kit::skeleton(5.).w(px(w)).h(px(10.))),
+            )
+    }))
+}
+
 fn get_started(width: f32, cx: &mut Context<VectorApp>) -> impl IntoElement {
     div().pt(px(6.)).px(px(7.)).child(
         div()
@@ -11419,7 +11486,7 @@ fn chat_row(store: &Store, chat: &SerializableChat, active: bool, pinned: bool) 
 
 // ── .chat ───────────────────────────────────────────────────────────────────────────────
 
-fn empty_pane(viktor: Option<Entity<crate::viktor::Viktor>>, on: crate::community::OnAct) -> AnyElement {
+fn empty_pane(viktor: Option<Entity<crate::viktor::Viktor>>, booted: bool, on: crate::community::OnAct) -> AnyElement {
     if let Some(viktor) = viktor {
         return div()
             .flex_1()
@@ -11438,14 +11505,21 @@ fn empty_pane(viktor: Option<Entity<crate::viktor::Viktor>>, on: crate::communit
         .items_center()
         .justify_center()
         .child(img("icons/vector-logo.svg").w(px(128.)).h(px(132.)).opacity(0.1))
-        .child(
+        .child(if booted {
             div()
                 .mt(px(14.))
                 .text_size(px(14.))
                 .line_height(px(24.))
                 .text_color(white_a(0.35))
-                .child(t::welcome_pick()),
-        )
+                .child(t::welcome_pick())
+                .into_any_element()
+        } else {
+            div()
+                .mt(px(14.))
+                .h(px(24.))
+                .child(crate::attachments::spinner(20., 2.5, 1., 0.25, white_a(0.1), white_a(0.45)))
+                .into_any_element()
+        })
         .into_any_element()
 }
 
@@ -13283,7 +13357,7 @@ impl VectorApp {
                         app.update(cx, |app, cx| app.rec_ui(ui, w, cx)).ok();
                     })
                 },
-                self.command_form_view(cx),
+                self.command_form_view(cx).map_or_else(|| (self.translate_strip(cx), None), |(s, f)| (Some(s), Some(f))),
                 lock.map(SharedString::from),
                 self.game_button(cx),
                 self.open.as_deref().is_some_and(|ch| translate_ops::Translating::covers(&self.translating, ch, self.input.read(cx).text())),
@@ -13703,7 +13777,7 @@ fn xdc_info_row(ctx: &timeline::Ctx, index: usize, info: &vector_core::xdc_state
             act(&app, timeline::Act::OpenApp(app.clone(), href.clone()), w, cx)
         }
     };
-    let author = if m.mine { String::new() } else { m.npub.clone().unwrap_or_default() };
+    let author = if m.mine { ctx.store.my_npub.clone() } else { m.npub.clone().unwrap_or_default() };
     let label = div()
         .id(SharedString::from(format!("xdc-info-{}", m.id)))
         .flex()
@@ -13754,14 +13828,13 @@ fn composer(
     (timer, send_probe): (Option<u64>, Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>),
     rec: &crate::recorder::Recorder,
     on_rec: crate::recorder::On,
-    command: Option<(AnyElement, AnyElement)>,
+    (strip, form): (Option<AnyElement>, Option<AnyElement>),
     lock: Option<SharedString>,
     game: Option<AnyElement>,
     translating: bool,
     cx: &mut Context<VectorApp>,
 ) -> impl IntoElement {
     use crate::recorder::State as R;
-    let (strip, form) = command.map_or((None, None), |(s, f)| (Some(s), Some(f)));
     let commanding = form.is_some();
     let locked = lock.is_some();
     let busy = !locked && matches!(rec.state, R::Recording | R::Locked | R::Preview | R::Cancelled);
@@ -13838,7 +13911,7 @@ fn composer(
         })
         .flex_shrink_0()
         .px(px(8.))
-        .pt(px(5. + 34. * opened + tray_h + if commanding { 34. } else { 0. }))
+        .pt(px(5. + 34. * opened + tray_h + if strip.is_some() { 34. } else { 0. }))
         .pb(px(5.))
         .bg(linear_gradient(
             90.,
@@ -20624,6 +20697,7 @@ impl VectorApp {
         }
         if timed {
             cx.evict_idle_images(idle, Some(window));
+            window.release_unseen_tiles();
             pack_atlas(window);
         }
         if any || shed {
@@ -21196,7 +21270,6 @@ impl VectorApp {
         }
     }
 
-    /// `openQrScanner`: needs a camera decoder this client doesn't carry yet.
     fn open_switcher(&mut self, cx: &mut Context<Self>) {
         let active = self.store.borrow().my_npub.clone();
         if !self.live {
@@ -22214,6 +22287,14 @@ impl VectorApp {
         if self.video.capturing(kind) || self.video.starting[k] {
             return;
         }
+        // Before anything is opened or asked for: it would all be for nothing.
+        if self.live
+            && self.call.live()
+            && let Err(e) = backend::calls::can_send_video()
+        {
+            self.show_toast(&e, cx);
+            return;
+        }
         #[cfg(not(target_family = "wasm"))]
         let opened = {
             if kind == VideoKind::Screen {
@@ -22230,7 +22311,9 @@ impl VectorApp {
         #[cfg(target_family = "wasm")]
         let opened = {
             let cap = if kind == VideoKind::Screen {
-                self.video.screen_opener(crate::callvideo::screen::Target::Monitor(0)).map(|o| o())
+                self.video
+                    .screen_opener(crate::callvideo::screen::Target::Monitor(0))
+                    .map(|o| o().and_then(|c| c.ok_or_else(|| t::call_screen_failed().to_string())))
             } else {
                 self.video.camera_opener(kind).map(|o| o())
             };
@@ -22277,12 +22360,24 @@ impl VectorApp {
         if self.screen_pick.is_some() {
             return;
         }
-        self.screen_pick = Some(crate::screenpick::Picker::new(change));
+        // Voice Channels carry no screen sound.
+        let sound = (self.call.live() && self.call.share_audio_native).then(|| {
+            if change {
+                self.call.share_audio_mine
+            } else {
+                !self.live || backend::prefs::sql_bools(&[(SHARE_SOUND, true)])[0]
+            }
+        });
+        self.screen_pick = Some(crate::screenpick::Picker::new(change, sound));
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async { crate::callvideo::screen::sources() }).await;
             this.update(cx, |this, cx| {
                 if let Some(p) = this.screen_pick.as_mut() {
                     p.fill(found);
+                    // The desktop has the only question: straight to it.
+                    if p.asks() && p.sound.is_none() {
+                        this.on_screen_pick(crate::screenpick::Act::Share, cx);
+                    }
                     cx.notify();
                 }
             })
@@ -22304,10 +22399,16 @@ impl VectorApp {
         let Some(p) = self.screen_pick.as_mut() else { return };
         match act {
             Act::Select(i) => p.selected = Some(i),
+            Act::Sound(on) => {
+                p.sound = Some(on);
+                if self.live {
+                    backend::prefs::set_sql(SHARE_SOUND, on.to_string());
+                }
+            }
             Act::Cancel => self.close_screen_pick(),
             Act::Share => {
-                let Some(target) = p.chosen() else { return };
-                let change = p.change;
+                let Some((target, source)) = p.chosen().map(|c| (c.target, c.sound)) else { return };
+                let (change, sound) = (p.change, p.sound);
                 self.close_screen_pick();
                 let Some(open) = self.video.screen_opener(target) else {
                     self.show_toast(&t::call_screen_failed(), cx);
@@ -22316,9 +22417,25 @@ impl VectorApp {
                 if !change {
                     self.video.starting[1] = true;
                 }
-                let told = (self.live && !change).then(|| self.video_backend(1, true));
+                let tell = self.live && !change;
+                // Nobody hears of a share the person may yet decide against.
+                let told = (tell && !target.asks()).then(|| self.video_backend(1, true));
                 cx.spawn(async move |this, cx| {
-                    let cap = cx.background_executor().spawn(async move { open() }).await;
+                    let cap = if target.asks() {
+                        // Its own thread: the pool's would be held for as long as they take.
+                        let (tx, rx) = futures::channel::oneshot::channel();
+                        let asked = crate::thread::Builder::new().name("screen-ask".into()).spawn(move || drop(tx.send(open())));
+                        match asked {
+                            Ok(_) => rx.await.unwrap_or_else(|_| Err(t::call_screen_failed().to_string())),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    } else {
+                        cx.background_executor().spawn(async move { open() }).await
+                    };
+                    let told = match &cap {
+                        Ok(Some(_)) if tell && target.asks() => this.update(cx, |this, _| this.video_backend(1, true)).ok(),
+                        _ => told,
+                    };
                     let told = match (&cap, told) {
                         (Ok(_), Some(rx)) => {
                             rx.await.unwrap_or_else(|_| Err(t::call_not_in_call().to_string()))
@@ -22328,10 +22445,19 @@ impl VectorApp {
                     this.update(cx, |this, cx| {
                         this.video.starting[1] = false;
                         match (cap, told) {
-                            (Ok(cap), Ok(())) if change => this.video.replace(VideoKind::Screen, cap),
-                            (Ok(cap), Ok(())) => {
-                                this.video.attach(VideoKind::Screen, cap);
-                                this.call.video_mine[1] = true;
+                            (Ok(None), _) => {}
+                            (Ok(Some(cap)), Ok(())) => {
+                                if change {
+                                    this.video.replace(VideoKind::Screen, cap);
+                                } else {
+                                    this.video.attach(VideoKind::Screen, cap);
+                                    this.call.video_mine[1] = true;
+                                }
+                                // After the screen: its sound can't go out ahead of it.
+                                if let Some(on) = sound {
+                                    this.call.share_audio_mine = on;
+                                    this.call_cmd(backend::calls::share_sound(source, on), cx);
+                                }
                             }
                             (Err(e), _) | (_, Err(e)) => this.show_toast(&e, cx),
                         }
@@ -24898,7 +25024,7 @@ impl VectorApp {
             (1. - (e - hold) / 0.3).max(0.)
         };
         if opacity < 1. && opacity > 0. {
-            window.request_animation_frame();
+            window.request_slide_frame();
         }
         Some(
             gpui::deferred(

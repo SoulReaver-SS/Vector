@@ -313,7 +313,7 @@ pub fn sole_ready<'a>(ctx: &Ctx, m: &'a Message) -> Option<&'a Attachment> {
 }
 
 /// The toolbar buttons for a message's only file.
-pub fn toolbar_buttons(att: &Attachment) -> [(&'static str, SharedString, Act); 2] {
+pub fn toolbar_buttons(att: &Attachment) -> Vec<(&'static str, SharedString, Act)> {
     file_buttons(att)
 }
 
@@ -327,21 +327,26 @@ pub fn copy_label(att: &Attachment) -> SharedString {
     kind(att).map_or_else(t::msg_copy_file, t::msg_copy_kind)
 }
 
+/// A browser's clipboard takes pictures and text, never a file.
+pub fn can_copy(att: &Attachment) -> bool {
+    !cfg!(target_family = "wasm") || matches!(ext(att).to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "jxl" | "avif" | "heic" | "heif" | "bmp")
+}
+
 pub fn save_label(att: &Attachment) -> SharedString {
     kind(att).map_or_else(t::msg_save_file, t::msg_save_kind)
 }
 
 /// An attachment's own Copy and Save (or Reveal, for a file already on disk), as the message
 /// toolbar draws its buttons.
-fn file_buttons(att: &Attachment) -> [(&'static str, SharedString, Act); 2] {
-    [
-        ("icons/copy.svg", copy_label(att), Act::CopyFile(att.id.clone())),
-        if att.resident {
+fn file_buttons(att: &Attachment) -> Vec<(&'static str, SharedString, Act)> {
+    let copy = can_copy(att).then(|| ("icons/copy.svg", copy_label(att), Act::CopyFile(att.id.clone())));
+    copy.into_iter()
+        .chain([if att.resident {
             ("icons/download.svg", save_label(att), Act::RevealFile(att.id.clone()))
         } else {
             ("icons/file-search.svg", t::msg_reveal(), Act::RevealFile(att.id.clone()))
-        },
-    ]
+        }])
+        .collect()
 }
 
 fn file_button(ctx: &Ctx, m: &Message, att: &Attachment, i: usize, (icon, label, a): (&'static str, SharedString, Act)) -> impl IntoElement {
@@ -984,7 +989,26 @@ pub fn spinner(
     spinner_with(size, thickness, period, move || fill, track, color)
 }
 
-/// [`spinner`] with its fill read at each paint.
+/// The part of a ring filling `bounds` between two angles, clockwise from the top.
+fn ring_arc(bounds: Bounds<Pixels>, thickness: f32, from: f32, to: f32) -> Option<gpui::Path<Pixels>> {
+    let center = bounds.center();
+    let r_out = f32::from(bounds.size.width.min(bounds.size.height)) / 2.;
+    let r_in = r_out - thickness;
+    let steps = ((to - from).abs() / TAU * 96.).ceil().max(2.) as usize;
+    let at = |r: f32, a: f32| point(center.x + px(r * a.sin()), center.y - px(r * a.cos()));
+    let mut pts = Vec::with_capacity(steps * 2 + 2);
+    for k in 0..=steps {
+        pts.push(at(r_out, from + (to - from) * k as f32 / steps as f32));
+    }
+    for k in (0..=steps).rev() {
+        pts.push(at(r_in, from + (to - from) * k as f32 / steps as f32));
+    }
+    let mut b = PathBuilder::fill();
+    b.add_polygon(&pts, true);
+    b.build().ok()
+}
+
+/// [`spinner`] with its fill read at each frame.
 fn spinner_with(
     size: f32,
     thickness: f32,
@@ -993,41 +1017,20 @@ fn spinner_with(
     track: gpui::Hsla,
     color: gpui::Hsla,
 ) -> AnyElement {
+    let fill = std::rc::Rc::new(fill);
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
-            let turn = (EPOCH.elapsed().as_secs_f32() / period).fract() * TAU;
-            let center = bounds.center();
-            let r_out = f32::from(bounds.size.width.min(bounds.size.height)) / 2.;
-            let r_in = r_out - thickness;
-            let arc = |from: f32, to: f32| -> Option<gpui::Path<Pixels>> {
-                let steps = ((to - from).abs() / TAU * 96.).ceil().max(2.) as usize;
-                let at =
-                    |r: f32, a: f32| point(center.x + px(r * a.sin()), center.y - px(r * a.cos()));
-                let mut pts = Vec::with_capacity(steps * 2 + 2);
-                for k in 0..=steps {
-                    pts.push(at(r_out, from + (to - from) * k as f32 / steps as f32));
-                }
-                for k in (0..=steps).rev() {
-                    pts.push(at(r_in, from + (to - from) * k as f32 / steps as f32));
-                }
-                let mut b = PathBuilder::fill();
-                b.add_polygon(&pts, true);
-                b.build().ok()
-            };
-            let fill = fill();
-            let split = turn + fill * TAU;
-            if fill < 1.
-                && let Some(p) = arc(split, turn + TAU)
-            {
-                window.paint_path(p, track);
-            }
-            if fill > 0.
-                && let Some(p) = arc(turn, split)
-            {
-                window.paint_path(p, color);
-            }
-            window.request_animation_frame();
+            let turn = move || (EPOCH.elapsed().as_secs_f32() / period).fract() * TAU;
+            let read = fill.clone();
+            window.paint_live_path(bounds, track, move |bounds| {
+                let (turn, fill) = (turn(), read());
+                (fill < 1.).then(|| ring_arc(bounds, thickness, turn + fill * TAU, turn + TAU)).flatten()
+            });
+            window.paint_live_path(bounds, color, move |bounds| {
+                let (turn, fill) = (turn(), fill());
+                (fill > 0.).then(|| ring_arc(bounds, thickness, turn, turn + fill * TAU)).flatten()
+            });
         },
     )
     .size(px(size))
@@ -1260,21 +1263,7 @@ fn file_box_on(
                 .child(title),
         );
         match live.as_ref().filter(|_| state == FileState::Local && label.is_none()) {
-            Some(live) => text
-                .when_some(live.summary.as_ref().filter(|s| !s.is_empty()), |t, s| {
-                    t.child(
-                        div()
-                            .mt(px(2.))
-                            .text_size(px(12.))
-                            .line_height(px(15.))
-                            .text_color(white_a(0.7))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(crate::kit::one_line(s).into_owned()),
-                    )
-                })
-                .child(session_line(ctx, live)),
+            Some(live) => text.child(session_line(ctx, live)),
             None => text.child(
                 div()
                     .mt(px(3.))
@@ -1465,7 +1454,7 @@ fn session_line(ctx: &Ctx, live: &crate::media::XdcLive) -> AnyElement {
                                     .border_1()
                                     .border_color(c(0x1a1a2e))
                                     .overflow_hidden()
-                                    .child(crate::ui::avatar(ctx.store, npub, 14.))
+                                    .child(crate::ui::avatar(ctx.store, npub, 12.))
                                     .into_any_element()
                             }))
                             .when(n == 0, |d| {

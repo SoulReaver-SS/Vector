@@ -1454,12 +1454,17 @@ impl Videos {
     }
 }
 
-/// A video file's pictures at each of `at`, for a filmstrip. Blocking.
+/// A video file's pictures at each of `at`, for a filmstrip; a slot can be sent twice, the
+/// second the better. Blocking.
 #[cfg(all(feature = "video", not(target_family = "wasm")))]
-pub fn stills(path: &std::path::Path, size: (u32, u32), at: &[u64], each: &mut dyn FnMut(usize, image::RgbaImage) -> bool) {
-    if let Ok(input) = crate::audio::AudioInputSpec::File(path.to_path_buf()).open() {
-        ff::stills(input, size, at, each);
-    }
+pub fn stills(path: &std::path::Path, size: (u32, u32), at: &[u64], each: &(dyn Fn(usize, image::RgbaImage) -> bool + Sync)) {
+    let open = || crate::audio::AudioInputSpec::File(path.to_path_buf()).open().ok();
+    ff::stills(&open, size, at, each);
+}
+
+/// A video file's first frame fitted inside `max`; None without FFmpeg.
+pub fn poster_within(path: &std::path::Path, max: (u32, u32)) -> Option<Arc<RenderImage>> {
+    ff::poster_within(crate::audio::AudioInputSpec::File(path.to_path_buf()).open().ok()?, max)
 }
 
 /// A video file's first frame, `scale` of its shown size; None without FFmpeg.
@@ -1505,6 +1510,9 @@ mod ff {
         None
     }
     pub fn probe(_: AudioInput, _: f32) -> Option<Info> {
+        None
+    }
+    pub fn poster_within(_: AudioInput, _: (u32, u32)) -> Option<std::sync::Arc<gpui::RenderImage>> {
         None
     }
     pub fn decode(_: AudioInput, _: (u32, u32), _: u64, _: Receiver<Cmd>, _: std::sync::mpsc::SyncSender<Out>, _: bool) -> Option<()> {
@@ -1586,6 +1594,8 @@ pub fn view_with(id: &str, clip: &Clip, dim: bool, size: Option<(f32, f32)>, rad
     let time: SharedString = format!("{} / {}", crate::audio::format_time(pos), crate::audio::format_time(duration)).into();
     // A clip past an hour has a longer time readout; the seek bar keeps its room.
     let long = if duration >= 3_600_000 { 60. } else { 0. };
+    // A silent clip has nothing to turn down; until the probe lands the button holds its place.
+    let sounds = info.is_none_or(|i| i.audio);
     let narrow_level = w < 380. + long && info.is_some_and(|i| i.audio);
     let cc_able = crate::captions::available() && info.is_some_and(|i| i.audio);
     // Where the bar has room the captions sit in it; else at the picture's top right.
@@ -1669,7 +1679,7 @@ pub fn view_with(id: &str, clip: &Clip, dim: bool, size: Option<(f32, f32)>, rad
                             .child(speed_label),
                     )
                 })
-                .child({
+                .when(sounds, |d| d.child({
                     let mute = button(
                         if clip.muted { "icons/volume-mute.svg" } else { "icons/volume-max.svg" },
                         "vmute",
@@ -1717,7 +1727,7 @@ pub fn view_with(id: &str, clip: &Clip, dim: bool, size: Option<(f32, f32)>, rad
                     } else {
                         mute.into_any_element()
                     }
-                })
+                }))
                 // The seek bar keeps its room: the level, then the speed, then the time give way.
                 .when(w >= 380. + long && info.is_some_and(|i| i.audio), |d| {
                     // Room for the knob, which overhangs the track's ends.

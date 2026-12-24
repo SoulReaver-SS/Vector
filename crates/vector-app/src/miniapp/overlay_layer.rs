@@ -42,6 +42,8 @@ pub struct Layer {
     /// The game below is on Wayland itself: keys come through a window of their own (`sink`).
     native: Cell<bool>,
     sink: RefCell<Option<gtk::Window>>,
+    /// Told where the window manager put the keys window, in GTK's root coordinates.
+    landed: RefCell<Option<Box<dyn Fn(i32, i32)>>>,
     send: fn(&FromHost, &[u8]),
 }
 
@@ -78,6 +80,7 @@ pub fn attach(label: &str, holder: &gtk::Overlay, web: &gtk::Widget, window: &gt
         top: RefCell::new(None),
         native: Cell::new(false),
         sink: RefCell::new(None),
+        landed: RefCell::new(None),
         send,
     });
     {
@@ -107,10 +110,19 @@ pub fn attach(label: &str, holder: &gtk::Overlay, web: &gtk::Widget, window: &gt
     }
     {
         let l = layer.clone();
-        area.connect_size_allocate(move |a, alloc| {
-            let s = a.scale_factor().max(1);
-            let size = ((alloc.width() * s) as f32, (alloc.height() * s) as f32);
-            send(&FromHost::OverlaySize { label: l.label.clone(), size, scale: s as f32 }, &[]);
+        area.connect_size_allocate(move |a, alloc| l.sized(a, alloc));
+    }
+    // A scale changed mid-game leaves the allocation alone, so it is told apart.
+    {
+        let l = layer.clone();
+        area.connect_scale_factor_notify(move |a| l.sized(a, &a.allocation()));
+    }
+    if let Some(settings) = gtk::Settings::default() {
+        let (l, a) = (Rc::downgrade(&layer), area.downgrade());
+        settings.connect_gtk_xft_dpi_notify(move |_| {
+            if let (Some(l), Some(a)) = (l.upgrade(), a.upgrade()) {
+                l.sized(&a, &a.allocation());
+            }
         });
     }
     // The overlay's keys, on the window: it runs before the WebView ever sees the key.
@@ -211,6 +223,15 @@ impl Layer {
         which.is_some()
     }
 
+    /// Tells the app what to draw at: the area in device pixels, and how big a point is there.
+    fn sized(&self, a: &gtk::DrawingArea, alloc: &gtk::Allocation) {
+        let s = a.scale_factor().max(1);
+        let size = ((alloc.width() * s) as f32, (alloc.height() * s) as f32);
+        // GTK scales windows by whole numbers only: a desktop set to 150% says so in its DPI.
+        let dpi = gtk::Settings::default().map_or(0, |g| g.gtk_xft_dpi());
+        (self.send)(&FromHost::OverlaySize { label: self.label.clone(), size, scale: ui_scale(s, dpi) }, &[]);
+    }
+
     pub fn set_native(&self, native: bool) {
         self.native.set(native);
         if !native {
@@ -296,7 +317,20 @@ impl Layer {
         } else {
             sink.present();
             activate(&sink);
+            // Once the window manager has had time to place it.
+            let (l, sink) = (self.clone(), sink.downgrade());
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                if let Some((_, x, y)) = sink.upgrade().and_then(|s| s.window()).map(|w| w.origin())
+                    && let Some(tell) = l.landed.borrow().as_ref()
+                {
+                    tell(x, y);
+                }
+            });
         }
+    }
+
+    pub fn on_keys_window_placed(&self, tell: impl Fn(i32, i32) + 'static) {
+        *self.landed.borrow_mut() = Some(Box::new(tell));
     }
 
     /// The overlay stands in `window` of its own: input passes through it to the game below.
@@ -525,6 +559,12 @@ pub fn write_png(path: &str, bgra: &[u8], w: usize, h: usize, stride: usize) -> 
     enc.set_depth(png::BitDepth::Eight);
     let mut wr = enc.write_header().map_err(|e| e.to_string())?;
     wr.write_image_data(&rgba).map_err(|e| e.to_string())
+}
+
+/// `xft_dpi` is in 1024ths, unset when not positive.
+fn ui_scale(window: i32, xft_dpi: i32) -> f32 {
+    let dpi = xft_dpi.max(0) as f32 / (96. * 1024.);
+    dpi.clamp(window as f32, window.max(4) as f32)
 }
 
 fn dev(a: &gtk::DrawingArea, (x, y): (f64, f64)) -> (f32, f32) {

@@ -1178,8 +1178,8 @@ pub(crate) struct FrameRoom {
     mouse_listeners: usize,
     hitboxes: usize,
     nodes: usize,
-    scene: [usize; 12],
-    overlay: [usize; 12],
+    scene: crate::scene::SceneRoom,
+    overlay: crate::scene::SceneRoom,
     layout_nodes: usize,
 }
 
@@ -1293,6 +1293,11 @@ pub(crate) struct DrawCtx {
 }
 
 impl Frame {
+    /// Every picture sprite this frame draws, by [`sprite_key`].
+    fn drawn_sprites(&self) -> FxHashSet<SpriteKey> {
+        self.scene.polychrome_sprites.iter().chain(&self.overlay.polychrome_sprites).map(|s| sprite_key(&s.tile, &s.bounds)).collect()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         self.debug_bounds.insert(selector.clone(), bounds);
@@ -1589,6 +1594,8 @@ pub struct Window {
     pub(crate) needs_present: Rc<Cell<bool>>,
     /// Glows painted live, by the tag their shadows carry: see [`Window::paint_live_shadows`].
     live_shadows: FxHashMap<u32, (LiveShadow, f32)>,
+    /// The next frame draws the live paths again: see [`Window::paint_live_path`].
+    live_paths_armed: bool,
     /// What each projection slot draws through: [`Window::set_projection`].
     projections: [crate::Projection; crate::PROJECTION_SLOTS],
     last_full_draw: Instant,
@@ -2335,16 +2342,17 @@ impl Window {
                     })
                     .log_err();
 
-                // Keep presenting briefly after high-rate input to prevent display
-                // underclocking, but subject to the same power limits as redraws.
                 let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                // Presenting the same frame again keeps a ProMotion display from underclocking
+                // between inputs. Elsewhere it would only draw identical pixels.
+                let hold_rate = high_rate_input && cfg!(target_os = "macos");
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_frame_demand = invalidator.is_dirty()
                     || force_render
                     || has_next_frame_callbacks
                     || request_frame_options.require_presentation
                     || needs_present.get()
-                    || high_rate_input;
+                    || hold_rate;
 
                 let should_throttle = !request_frame_options.require_presentation;
                 let inactive_without_high_rate_input =
@@ -2424,12 +2432,12 @@ impl Window {
                 if force_render {
                     redraw_census::note("forced render", std::panic::Location::caller());
                 }
-                if high_rate_input && !should_draw {
+                if hold_rate && !should_draw {
                     redraw_census::note("present: high-rate input", std::panic::Location::caller());
                 }
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || high_rate_input;
+                    || hold_rate;
                 let hold = if should_draw {
                     cx.update(|cx| {
                         let budget = cx.frame_hold.asked.take()?;
@@ -2867,6 +2875,7 @@ impl Window {
             hovered,
             needs_present,
             live_shadows: FxHashMap::default(),
+            live_paths_armed: false,
             projections: [crate::Projection::IDENTITY; crate::PROJECTION_SLOTS],
             last_full_draw: Instant::now(),
             input_rate_tracker,
@@ -3046,6 +3055,30 @@ shift_mask!(Pixels);
 shift_mask!(ScaledPixels);
 
 impl ContentMask<ScaledPixels> {
+    /// Whether this only clips what is drawn in `area` to its rectangle: no rounded corner or
+    /// fade reaches it.
+    pub(crate) fn is_square_over(&self, area: &Bounds<ScaledPixels>) -> bool {
+        let (r, f) = (&self.corner_radii, &self.fade);
+        let radius = r.top_left.0.max(r.top_right.0).max(r.bottom_right.0).max(r.bottom_left.0);
+        let faded = f.top_len.0 > 0. || f.bottom_len.0 > 0. || f.left_len.0 > 0. || f.right_len.0 > 0.;
+        if radius <= 0. && !faded {
+            return true;
+        }
+        let edges = |b: &Bounds<ScaledPixels>| {
+            [b.origin.x.0, b.origin.y.0, b.origin.x.0 + b.size.width.0, b.origin.y.0 + b.size.height.0]
+        };
+        let (m, a) = (edges(&self.bounds), edges(&area.intersect(&self.bounds)));
+        let clear_of = |inset_x: f32, inset_y: f32| {
+            a[0] >= m[0] + inset_x && a[2] <= m[2] - inset_x && a[1] >= m[1] + inset_y && a[3] <= m[3] - inset_y
+        };
+        // A rounded mask antialiases its straight sides too.
+        (radius <= 0. || clear_of(radius + 0.5, 0.5) || clear_of(0.5, radius + 0.5))
+            && (f.top_len.0 <= 0. || a[1] >= f.top.0 + f.top_len.0)
+            && (f.bottom_len.0 <= 0. || a[3] <= f.bottom.0 - f.bottom_len.0)
+            && (f.left_len.0 <= 0. || a[0] >= f.left.0 + f.left_len.0)
+            && (f.right_len.0 <= 0. || a[2] <= f.right.0 - f.right_len.0)
+    }
+
     pub(crate) fn unscale(&self, factor: f32) -> ContentMask<Pixels> {
         let u = |v: ScaledPixels| px(v.0 / factor);
         let b = self.bounds;
@@ -3609,6 +3642,36 @@ impl Window {
         self.on_next_frame(move |_, cx| redraw_census::quiet(|| cx.notify_frame(entity)));
     }
 
+    /// [`Self::request_animation_frame`] for `view`, asked after it was built.
+    #[track_caller]
+    pub fn request_animation_frame_for(&self, view: EntityId) {
+        redraw_census::note("animation frame", std::panic::Location::caller());
+        self.on_next_frame(move |_, cx| redraw_census::quiet(|| cx.notify_frame(view)));
+    }
+
+    /// [`Self::request_animation_frame`] for motion of what the view draws itself: the cached
+    /// views inside it reuse their drawing, where an animation frame draws every one afresh.
+    #[track_caller]
+    pub fn request_slide_frame(&self) {
+        if self.keyed_depth > 0 {
+            return self.request_animation_frame();
+        }
+        self.request_rerender_frame(self.current_view());
+    }
+
+    /// [`Self::rerender`] in the next frame.
+    #[track_caller]
+    pub fn request_rerender_frame(&self, view: EntityId) {
+        redraw_census::note("slide frame", std::panic::Location::caller());
+        self.on_next_frame(move |window, _| window.rerender_soon(view));
+    }
+
+    /// [`Self::rerender`] for input handled between frames.
+    pub fn rerender_soon(&mut self, view: EntityId) {
+        self.rerender(view);
+        self.invalidator.set_dirty(true);
+    }
+
     /// [`Self::request_animation_frame`] that redraws every view next frame: for motion somewhere
     /// below that only the drawing, not a view, knows about.
     #[track_caller]
@@ -3772,9 +3835,17 @@ impl Window {
 
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
-    #[cfg(feature = "bench-support")]
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub fn rendered_scene(&self) -> &Scene {
         &self.rendered_frame.scene
+    }
+
+    /// Runs what waits for the next frame, as the platform's request for one would, without drawing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_next_frame_callbacks(&mut self, cx: &mut App) {
+        for callback in self.next_frame_callbacks.take() {
+            callback(self, cx);
+        }
     }
 
     /// Returns the quads in the most recently rendered frame's scene, so tests can assert on
@@ -4391,6 +4462,19 @@ impl Window {
         true
     }
 
+    /// Gives back the tiles of pictures this window no longer shows. Drawing does so as it goes,
+    /// which a window at rest never reaches: call it on a slow timer.
+    pub fn release_unseen_tiles(&mut self) {
+        for image in std::mem::take(&mut self.deferred_drops) {
+            if self.image_on_screen(&image) {
+                self.deferred_drops.push(image);
+            } else {
+                self.release_image(&image);
+            }
+        }
+        self.sweep_animation_tiles(Instant::now());
+    }
+
     /// Packs the atlas onto fewer pages once the window has drawn nothing since the last call:
     /// call it on a slow timer. The pixels move as they are, so nothing needs drawing again.
     pub fn pack_idle_atlas(&mut self) -> bool {
@@ -4444,8 +4528,9 @@ impl Window {
         }
         self.last_full_draw = Instant::now();
         self.draw_count += 1;
-        self.sweep_animation_tiles();
+        self.sweep_animation_tiles(self.last_full_draw);
         let _timed = draw_stats::Timed::start();
+        redraw_census::frame_begins();
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -4530,6 +4615,8 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
+        let target = self.viewport_size.scale(self.scale_factor());
+        self.next_frame.scene.target = size(target.width.floor(), target.height.floor());
         self.next_frame.finish(&mut self.rendered_frame);
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -5239,6 +5326,7 @@ impl Window {
         self.input_muted = ctx.input_muted;
         self.element_zoom = ctx.zoom;
         self.keep_ltr = ctx.keep_ltr;
+        self.note_drawing_view();
         let result = f(self);
         let DrawCtx {
             element_id_stack,
@@ -5257,6 +5345,7 @@ impl Window {
         self.text_style_stack = text_style_stack;
         self.content_mask_stack = content_mask_stack;
         self.rendered_entity_stack = rendered_entity_stack;
+        self.note_drawing_view();
         self.element_offset_stack = element_offset_stack;
         self.image_cache_stack = image_cache_stack;
         self.rem_size_override_stack = rem_size_override_stack;
@@ -5989,7 +6078,18 @@ impl Window {
     /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
     /// time.
     pub fn use_asset<A: Asset>(&mut self, source: &A::Source, cx: &mut App) -> Option<A::Output> {
-        cx.asset_entry::<A>(source).use_by(self.current_view())
+        self.use_load(cx.asset_entry::<A>(source))
+    }
+
+    /// The load's result, or this view told once it lands.
+    pub(crate) fn use_load<T: Clone + Send + 'static>(&self, load: &crate::asset_cache::CachedLoad<T>) -> Option<T> {
+        let view = self.current_view();
+        let root = self.root.as_ref().map(|r| r.entity_id()) == Some(view);
+        let loaded = load.use_by(view, root);
+        if loaded.is_none() {
+            keyed_volatile();
+        }
+        loaded
     }
 
     /// Asynchronously load an asset, if the asset hasn't finished loading or doesn't exist this will return None.
@@ -6322,18 +6422,16 @@ impl Window {
         let tag = ((key ^ (key >> 32)) as u32 & 0x7fff_fffe) | 1;
         let shadows = (live.make)(live.level.get());
         self.live_shadows.insert(tag, (live, self.element_opacity()));
-        let first = self.next_frame.scene.paint_operations.len();
+        let first = self.next_frame.scene.recorded.shadows.len();
         if inset {
             self.paint_inset_shadows(bounds, corner_radii, &shadows);
         } else {
             self.paint_outset_shadows(bounds, corner_radii, &shadows, 2);
         }
         let mut nth = 0u32;
-        for op in &mut self.next_frame.scene.paint_operations[first..] {
-            if let crate::scene::PaintOperation::Primitive(crate::Primitive::Shadow(s)) = op {
-                s.pad = tag | (nth << 31);
-                nth += 1;
-            }
+        for s in &mut self.next_frame.scene.recorded.shadows[first..] {
+            s.pad = tag | (nth << 31);
+            nth += 1;
         }
         // Only those that landed: one scrolled out of its mask is never inserted.
         for s in self.next_frame.scene.shadows.iter_mut().rev().take(nth as usize) {
@@ -6415,10 +6513,8 @@ impl Window {
             restyle(s);
         }
         // A cached view's next frame replays these recorded copies.
-        for op in scene.paint_operations.iter_mut() {
-            if let crate::scene::PaintOperation::Primitive(crate::Primitive::Shadow(s)) = op {
-                restyle(s);
-            }
+        for s in scene.recorded.shadows.iter_mut() {
+            restyle(s);
         }
         let changed = changed || swapped;
         if changed && !self.invalidator.is_dirty() {
@@ -6719,10 +6815,8 @@ impl Window {
                     sprite.tile = tile;
                 }
             }
-            for op in scene.paint_operations.iter_mut() {
-                if let crate::scene::PaintOperation::Primitive(crate::Primitive::PolychromeSprite(sprite)) = op
-                    && let Some(tile) = due(&sprite.tile, &sprite.bounds)
-                {
+            for sprite in scene.recorded.polychrome_sprites.iter_mut() {
+                if let Some(tile) = due(&sprite.tile, &sprite.bounds) {
                     sprite.tile = tile;
                 }
             }
@@ -7003,6 +7097,46 @@ impl Window {
         self.next_frame
             .scene
             .insert_primitive(path.scale(scale_factor));
+    }
+
+    /// Paints what `make` draws in `bounds`, and again on every frame after with no render, layout
+    /// or paint: only the frame is presented anew. Drawn within `bounds`, whatever `make` draws.
+    pub fn paint_live_path(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        color: impl Into<Background>,
+        make: impl Fn(Bounds<Pixels>) -> Option<Path<Pixels>> + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        let mut path = make(bounds).unwrap_or_else(|| Path::new(bounds.origin));
+        path.bounds = bounds;
+        path.content_mask = self.content_mask();
+        path.color = color.into().opacity(self.element_opacity());
+        let mut path = path.scale(scale);
+        path.live = Some(crate::scene::LivePath { make: Rc::new(make), bounds, scale, moved: Point::default(), zoomed: 1. });
+        self.next_frame.scene.insert_primitive(path);
+        self.arm_live_paths();
+    }
+
+    fn arm_live_paths(&mut self) {
+        if !std::mem::replace(&mut self.live_paths_armed, true) {
+            self.on_next_frame(|window, _| window.step_live_paths());
+        }
+    }
+
+    fn step_live_paths(&mut self) {
+        self.live_paths_armed = false;
+        let (shown, held) = self.rendered_frame.scene.step_live_paths();
+        let (over_shown, over_held) = self.rendered_frame.overlay.step_live_paths();
+        if held || over_held {
+            self.arm_live_paths();
+        }
+        // A pending redraw replays the paths just stepped.
+        if (shown || over_shown) && !self.invalidator.is_dirty() {
+            redraw_census::note("present: live path", std::panic::Location::caller());
+            self.needs_present.set(true);
+        }
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -7305,10 +7439,10 @@ impl Window {
         // holds will do, rather than one decoded and uploaded for nothing. Should it come off
         // the layer, `draw_held_frames` puts its due frame in.
         let drawn = self.media_held.get(&data.id).copied().unwrap_or(frame_index);
-        let before = self.next_frame.scene.polychrome_sprites.len();
+        let before = self.next_frame.scene.recorded.polychrome_sprites.len();
         self.paint_image(bounds, image_bounds, corner_radii, data.clone(), drawn, grayscale)?;
-        if let Some(sprite) = self.next_frame.scene.polychrome_sprites.get(before) {
-            let (tile, at) = (sprite.tile, sprite.bounds);
+        // As recorded for replay, so a picture this frame's clip hides counts too.
+        if let Some((tile, at)) = self.next_frame.scene.recorded.polychrome_sprites.get(before).map(|s| (s.tile, s.bounds)) {
             self.next_frame.animated.push(AnimatedSprite {
                 data,
                 clock,
@@ -7343,10 +7477,10 @@ impl Window {
         live: LiveImage,
     ) -> Result<()> {
         let data = live.borrow().clone();
-        let before = self.next_frame.scene.polychrome_sprites.len();
+        let before = self.next_frame.scene.recorded.polychrome_sprites.len();
         self.paint_image(bounds, image_bounds, corner_radii, data.clone(), 0, false)?;
-        if let Some(sprite) = self.next_frame.scene.polychrome_sprites.get(before) {
-            let (tile, at) = (sprite.tile, sprite.bounds);
+        // As recorded for replay, so a picture this frame's clip hides counts too.
+        if let Some((tile, at)) = self.next_frame.scene.recorded.polychrome_sprites.get(before).map(|s| (s.tile, s.bounds)) {
             self.next_frame.animated.push(AnimatedSprite {
                 data,
                 clock: Rc::default(),
@@ -7367,7 +7501,12 @@ impl Window {
 
     /// Whether the presented frame shows `live`.
     pub fn live_shown(&self, live: &LiveImage) -> bool {
-        self.rendered_frame.animated.iter().any(|a| a.live.as_ref().is_some_and(|l| Rc::ptr_eq(l, live)))
+        let mut records = self.rendered_frame.animated.iter().filter(|a| a.live.as_ref().is_some_and(|l| Rc::ptr_eq(l, live))).peekable();
+        if records.peek().is_none() {
+            return false;
+        }
+        let drawn = self.rendered_frame.drawn_sprites();
+        records.any(|a| drawn.contains(&sprite_key(&a.tile, &a.at)))
     }
 
     /// Moves every animated picture on screen to its due frame by swapping tiles in the
@@ -7408,11 +7547,13 @@ impl Window {
         }
         let tick = crate::elements::anim_tick();
         self.release_left_frames(&records);
+        // A replayed row keeps records for pictures its clip hides: those wait.
+        let on_screen = self.rendered_frame.drawn_sprites();
         // (tile shown, where, tile due): applied in one pass over the scene below.
         let mut swaps: Vec<(AtlasTile, Bounds<ScaledPixels>, AtlasTile)> = Vec::new();
         for r in &mut records {
             let count = r.data.frame_count();
-            if count < 2 {
+            if count < 2 || !on_screen.contains(&sprite_key(&r.tile, &r.at)) {
                 continue;
             }
             let shown = r.shown.min(count - 1);
@@ -7459,10 +7600,8 @@ impl Window {
                     }
                 }
                 // A cached view's next frame replays these recorded copies, not the sprites above.
-                for op in scene.paint_operations.iter_mut() {
-                    if let crate::scene::PaintOperation::Primitive(crate::Primitive::PolychromeSprite(sprite)) = op
-                        && let Some(tile) = due(&sprite.tile, &sprite.bounds)
-                    {
+                for sprite in scene.recorded.polychrome_sprites.iter_mut() {
+                    if let Some(tile) = due(&sprite.tile, &sprite.bounds) {
                         sprite.tile = tile;
                     }
                 }
@@ -7512,10 +7651,8 @@ impl Window {
                     sprite.tile = tile;
                 }
             }
-            for op in scene.paint_operations.iter_mut() {
-                if let crate::scene::PaintOperation::Primitive(crate::Primitive::PolychromeSprite(sprite)) = op
-                    && let Some(tile) = due(&sprite.tile, &sprite.bounds)
-                {
+            for sprite in scene.recorded.polychrome_sprites.iter_mut() {
+                if let Some(tile) = due(&sprite.tile, &sprite.bounds) {
                     sprite.tile = tile;
                 }
             }
@@ -7823,10 +7960,9 @@ impl Window {
     /// more), a copy of pixels the cache holds anyway. One unpainted for a few seconds (an
     /// animation, each frame its own tile, sooner) and absent from the frame on screen gives its
     /// tiles back now; drawn again, it uploads again.
-    fn sweep_animation_tiles(&mut self) {
+    fn sweep_animation_tiles(&mut self, now: Instant) {
         const IDLE: Duration = Duration::from_secs(2);
         const IDLE_STILL: Duration = Duration::from_secs(5);
-        let now = self.last_full_draw;
         if self.anim_painted.is_empty() || now.duration_since(self.anim_swept) < Duration::from_secs(1) {
             return;
         }
@@ -7850,6 +7986,11 @@ impl Window {
             .map(|s| (s.tile.texture_id, s.tile.tile_id.0))
             .collect();
         for (id, frames) in stale {
+            // A compositor layer may be showing it in place of its sprite.
+            if self.rendered_frame.animated.iter().any(|a| a.data.id == id) {
+                self.anim_painted.insert(id, (now, frames));
+                continue;
+            }
             let keys: Vec<AtlasKey> = (0..frames)
                 .map(|frame_index| RenderImageParams { image_id: id, frame_index }.into())
                 .collect();
@@ -8102,9 +8243,16 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.rendered_entity_stack.push(id);
+        self.note_drawing_view();
         let result = f(self);
         self.rendered_entity_stack.pop();
+        self.note_drawing_view();
         result
+    }
+
+    fn note_drawing_view(&self) {
+        let root = self.root.as_ref().map(|r| r.entity_id());
+        DRAWING_VIEW.with(|v| v.set(self.rendered_entity_stack.last().copied().filter(|id| Some(*id) != root)));
     }
 
     /// Executes the provided function with the specified image cache.
@@ -13539,6 +13687,14 @@ fn image_tile(atlas: &dyn PlatformAtlas, data: &RenderImage, ix: usize) -> Resul
     })
 }
 
+/// A sprite by its atlas tile and where it sits.
+type SpriteKey = (AtlasTextureId, u32, [u32; 4]);
+
+fn sprite_key(tile: &AtlasTile, at: &Bounds<ScaledPixels>) -> SpriteKey {
+    let at = [at.origin.x.0, at.origin.y.0, at.size.width.0, at.size.height.0].map(f32::to_bits);
+    (tile.texture_id, tile.tile_id.0, at)
+}
+
 /// The part of `tile` that shows when an image laid out at `image_bounds` is cut to `visible_bounds`.
 fn sub_tile(tile: AtlasTile, visible_bounds: Bounds<Pixels>, image_bounds: Bounds<Pixels>) -> AtlasTile {
     if visible_bounds == image_bounds {
@@ -13592,6 +13748,17 @@ thread_local! {
 /// still loading, a window onto a long block): it draws afresh next frame rather than replay.
 pub fn keyed_volatile() {
     KEYED_VOLATILE.with(|v| v.set(v.get() + 1));
+}
+
+thread_local! {
+    static DRAWING_VIEW: Cell<Option<EntityId>> = const { Cell::new(None) };
+}
+
+/// The view being drawn, for a cache that is asked for things while drawing and tells who asked
+/// once they load. None outside a draw, and in the window's root, which may hand what it read
+/// on to views inside it.
+pub fn drawing_view() -> Option<EntityId> {
+    DRAWING_VIEW.with(Cell::get)
 }
 
 pub(crate) fn keyed_volatile_count() -> u64 {
@@ -13826,11 +13993,34 @@ pub mod redraw_census {
     thread_local! {
         static TALLY: RefCell<Tally> = RefCell::new(Tally::default());
         static QUIET: Cell<bool> = const { Cell::new(false) };
+        /// Under `GPUI_FRAME_LOG`, what asked for the next draw, and for the one under way.
+        static ASKED: RefCell<[Vec<(&'static str, &'static Location<'static>)>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+    }
+
+    /// A draw begins: what was asked for so far caused it.
+    pub(crate) fn frame_begins() {
+        if super::draw_stats::frame_log() {
+            ASKED.with_borrow_mut(|[next, now]| *now = std::mem::take(next));
+        }
+    }
+
+    pub(crate) fn frame_causes() -> String {
+        let place = |(cause, at): &(&str, &Location)| {
+            let file = at.file().rsplit('/').next().unwrap_or_default();
+            format!("{cause} {file}:{}", at.line())
+        };
+        ASKED.with_borrow(|[_, now]| now.iter().map(place).collect::<Vec<_>>().join("; "))
     }
 
     /// One `cause` raised at `at`: a notify, an animation frame asked for, a present.
     pub fn note(cause: &'static str, at: &'static Location<'static>) {
-        if !on() || QUIET.get() {
+        if QUIET.get() {
+            return;
+        }
+        if super::draw_stats::frame_log() {
+            ASKED.with_borrow_mut(|[next, _]| next.push((cause, at)));
+        }
+        if !on() {
             return;
         }
         TALLY.with(|t| *t.borrow_mut().causes.entry((cause, at)).or_default() += 1);
@@ -13962,6 +14152,44 @@ pub mod hitch {
     pub const PRESENT_WAIT: usize = 11;
     const PARTS: usize = 12;
 
+    /// Tiles a frame made for the atlas, glyphs then pictures: how many, their bytes, and how
+    /// long rasterizing or converting and uploading them took.
+    #[derive(Default, Clone, Copy)]
+    struct Fresh([(u32, usize, Duration); 2]);
+
+    impl Fresh {
+        fn merge(&mut self, o: &Fresh) {
+            for (a, b) in self.0.iter_mut().zip(o.0) {
+                *a = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+            }
+        }
+
+        fn line(&self) -> String {
+            ["glyphs", "pictures"]
+                .iter()
+                .zip(self.0)
+                .filter(|(_, (n, ..))| *n > 0)
+                .map(|(what, (n, bytes, took))| {
+                    format!("; new {what} {n} ({} KB) {} ms", bytes >> 10, (took.as_secs_f64() * 1e4).round() / 10.)
+                })
+                .collect()
+        }
+    }
+
+    thread_local! {
+        static FRESH: std::cell::Cell<Fresh> = const { std::cell::Cell::new(Fresh([(0, 0, Duration::ZERO); 2])) };
+    }
+
+    /// `n` new tiles of `bytes` in all, or part of the work on one (`n` 0).
+    pub(crate) fn fresh(picture: bool, n: u32, bytes: usize, from: Instant) {
+        FRESH.with(|f| {
+            let mut fresh = f.get();
+            let e = &mut fresh.0[picture as usize];
+            *e = (e.0 + n, e.1 + bytes, e.2 + from.elapsed());
+            f.set(fresh);
+        });
+    }
+
     #[derive(Default, Clone)]
     struct Tally {
         frames: u32,
@@ -13971,7 +14199,8 @@ pub mod hitch {
         /// Over-budget frames by their largest part.
         by_cause: [u32; PARTS],
         frame_sum: [Duration; PARTS],
-        worst_frame: (Duration, [Duration; PARTS]),
+        worst_frame: (Duration, [Duration; PARTS], Fresh),
+        fresh: Fresh,
         tasks: FxHashMap<&'static Location<'static>, (u32, Duration)>,
         inputs: (u32, Duration),
         /// Frames that waited over 100 ms for a drawable (the display's pacing, or a layer the
@@ -14075,6 +14304,7 @@ pub mod hitch {
             if o.worst_frame.0 > self.worst_frame.0 {
                 self.worst_frame = o.worst_frame;
             }
+            self.fresh.merge(&o.fresh);
             for (at, (n, worst)) in &o.tasks {
                 let e = self.tasks.entry(*at).or_default();
                 e.0 += n;
@@ -14121,14 +14351,16 @@ pub mod hitch {
             tasks.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
             let tasks: Vec<String> = tasks.iter().take(6).map(|(at, (n, worst))| format!("{}:{} {n}x worst {}", at.file(), at.line(), ms(*worst))).collect();
             let mut out = vec![format!(
-                "hitch census {secs:.0}s: frames over {over} ms {} (2x {}, 4x {}; by largest part: {}) (worst {} ms: {}; all: {}) | tasks over {over} ms: {} | input over {over} ms {} (worst {} ms) | drawable waits over 100 ms {} (worst {} ms) | paced by the display {}",
+                "hitch census {secs:.0}s: frames over {over} ms {} (2x {}, 4x {}; by largest part: {}) (worst {} ms: {}{}; all: {}{}) | tasks over {over} ms: {} | input over {over} ms {} (worst {} ms) | drawable waits over 100 ms {} (worst {} ms) | paced by the display {}",
                 t.frames,
                 t.frames_2x,
                 t.frames_4x,
                 NAMES.iter().zip(t.by_cause).filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", "),
                 ms(t.worst_frame.0),
                 parts(&t.worst_frame.1),
+                t.worst_frame.2.line(),
                 parts(&t.frame_sum),
+                t.fresh.line(),
                 if tasks.is_empty() { "none".into() } else { tasks.join("; ") },
                 t.inputs.0,
                 ms(t.inputs.1),
@@ -14258,6 +14490,7 @@ pub mod hitch {
         }
         FRAME.with(|f| *f.borrow_mut() = Some((Instant::now(), [Duration::ZERO; PARTS])));
         VIEWS.with(|v| *v.borrow_mut() = FrameViews::default());
+        FRESH.take();
         Some(FrameGuard)
     }
 
@@ -14310,8 +14543,10 @@ pub mod hitch {
                 for (sum, p) in t.frame_sum.iter_mut().zip(parts) {
                     *sum += p;
                 }
+                let fresh = FRESH.get();
+                t.fresh.merge(&fresh);
                 if total > t.worst_frame.0 {
-                    t.worst_frame = (total, parts);
+                    t.worst_frame = (total, parts, fresh);
                 }
                 VIEWS.with(|v| {
                     let v = v.borrow();
@@ -14469,7 +14704,8 @@ pub mod draw_stats {
             sum.fetch_add(t.as_nanos() as u64, Ordering::Relaxed);
         }
         if frame_log() {
-            eprintln!("[phases] {:?}", took.map(|t| (t.as_secs_f64() * 1e5).round() / 1e2));
+            let why = super::redraw_census::frame_causes();
+            eprintln!("[phases] {:?} {why}", took.map(|t| (t.as_secs_f64() * 1e5).round() / 1e2));
         }
     }
 

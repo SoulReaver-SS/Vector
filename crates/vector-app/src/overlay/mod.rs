@@ -260,7 +260,8 @@ pub enum Act {
 pub enum ReplayAct {
     On(bool),
     Secs(u32),
-    Quality(u8),
+    Height(u32),
+    Fps(u32),
 }
 
 pub type OnAct = Rc<dyn Fn(Act, &mut Window, &mut App)>;
@@ -1068,7 +1069,8 @@ impl Overlay {
                     match r {
                         ReplayAct::On(on) => s.replay.on = on,
                         ReplayAct::Secs(n) => s.replay.secs = n,
-                        ReplayAct::Quality(q) => s.replay.quality = q,
+                        ReplayAct::Height(h) => s.replay.height = h,
+                        ReplayAct::Fps(f) => s.replay.fps = f,
                     }
                 }
                 saved.borrow().save();
@@ -1104,8 +1106,10 @@ impl Overlay {
             Act::Select(w) => self.selected = w,
             Act::Pin(w) => {
                 if layout::premium() {
-                    let mut cfg = self.layout().get(w);
-                    cfg.on = !cfg.on;
+                    let layout = self.layout();
+                    let mut cfg = layout.get(w);
+                    // With another chat pinned, this moves the pin here.
+                    cfg.on = !layout.pinned(w, self.chat.as_deref(), true);
                     self.set_cfg(w, cfg);
                     if w == Widget::Chat {
                         self.update_layout(|l| l.chat = self.chat.clone());

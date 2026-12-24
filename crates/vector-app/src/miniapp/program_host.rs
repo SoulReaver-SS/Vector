@@ -3,11 +3,11 @@
 //! game's pixels read from the X server for instant replay and screenshots. Nothing touches the
 //! game's process. Compiled into `vector-app-miniapp` only, run with GDK on X11.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use gtk::glib::translate::ToGlibPtr;
@@ -18,7 +18,7 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, GrabMode, ImageFormat, ModMask, StackMode};
 use x11rb::rust_connection::RustConnection;
 
-use crate::cast::WindowCast;
+use crate::cast::ScreenCast;
 use crate::overlay_layer::{self, Layer};
 use crate::replay::{Replay, Spec};
 use crate::wire::{self, FromHost, ReplaySpec};
@@ -31,12 +31,19 @@ struct Program {
     replay: Option<(Arc<Replay>, Arc<AtomicBool>)>,
     /// The window of a game on Wayland itself, as the desktop shares it.
     native: Arc<NativeWindow>,
+    /// Where the game is, in the X server's pixels.
+    frame: Rc<Cell<[i32; 4]>>,
+    /// The monitor it was last shown on (Hyprland only).
+    on: Option<(i32, i32)>,
+    /// GNOME and KDE don't say which monitor a Wayland game is on. A new window opens on the
+    /// one in use, so this is where the keys window last landed, in GTK's coordinates.
+    screen: Option<(i32, i32)>,
 }
 
 struct NativeWindow {
     label: String,
     /// Held while the desktop is asked, so a screenshot waits for the answer replay is waiting for.
-    cast: Mutex<Option<WindowCast>>,
+    cast: Mutex<Option<ScreenCast>>,
     token: Mutex<Option<String>>,
     /// The person said no, or the desktop can't: replay doesn't ask again.
     refused: AtomicBool,
@@ -58,7 +65,7 @@ impl NativeWindow {
             let token = self.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let (send, label) = (self.send, self.label.clone());
             // The overlay sits above every window, the desktop's question among them.
-            match WindowCast::open(token.as_deref(), move || send(&FromHost::Dismiss { label }, &[])) {
+            match ScreenCast::window(token.as_deref(), move || send(&FromHost::Dismiss { label }, &[])) {
                 Ok(c) => {
                     self.refused.store(false, Ordering::Relaxed);
                     if let Some(token) = &c.restore {
@@ -125,27 +132,113 @@ pub fn place(label: &str, xid: u32, frame: [i32; 4], front: bool, under: u32, se
         window.add(&holder);
         let layer = overlay_layer::attach(label, &holder, under.upcast_ref(), &window, send);
         layer.set_top(&window);
+        let program = label.to_string();
+        layer.on_keys_window_placed(move |x, y| moved_to(&program, x, y));
         holder.show_all();
+        let frame = Rc::new(Cell::new(frame));
+        let at = frame.clone();
+        window.connect_scale_factor_notify(move |w| fit(w, at.get()));
         let native = Arc::new(NativeWindow { label: label.to_string(), cast: Mutex::new(None), token: Mutex::new(None), refused: AtomicBool::new(false), send });
-        PROGRAMS.with(|p| p.borrow_mut().insert(label.to_string(), Program { window, layer, xid, replay: None, native }));
+        PROGRAMS.with(|p| p.borrow_mut().insert(label.to_string(), Program { window, layer, xid, replay: None, native, frame, on: None, screen: None }));
     }
     PROGRAMS.with(|p| {
         let mut p = p.borrow_mut();
         let Some(prog) = p.get_mut(label) else { return };
         prog.xid = xid;
         prog.layer.set_native(xid == 0);
-        let [x, y, w, h] = frame;
-        prog.window.move_(x, y);
-        prog.window.resize(w.max(1), h.max(1));
+        let frame = match prog.screen {
+            Some((x, y)) if xid == 0 => monitor_frame(&prog.window, x, y).unwrap_or(frame),
+            _ => frame,
+        };
+        prog.frame.set(frame);
+        fit(&prog.window, frame);
         if front {
+            // Newer Hyprland reads a moved overlay's position against the monitor it was mapped
+            // on, and XWayland's layout need not match its own: a new monitor needs a new map.
+            // A Wayland game's frame is its whole monitor, and a new map leaves it underneath.
+            if *HYPR_REMAPS && xid != 0 {
+                let on = monitor_under(&prog.window, frame);
+                if prog.on != on && prog.window.is_visible() {
+                    prog.window.hide();
+                    prog.layer.lost_front();
+                }
+                prog.on = on;
+            }
+            let shown = prog.window.is_visible();
             prog.window.show();
             restack(&prog.window, under);
+            if xid == 0 && !shown && *HYPR_REMAPS {
+                lift(label);
+            }
         } else {
             prog.window.hide();
             prog.layer.lost_front();
         }
     });
     hold_keys(label, front);
+}
+
+/// Puts `window` over `frame`. The frame is in the X server's pixels; GTK multiplies what it's
+/// given by its window scale.
+fn fit(window: &gtk::Window, [x, y, w, h]: [i32; 4]) {
+    let s = window.scale_factor().max(1);
+    window.move_(x.div_euclid(s), y.div_euclid(s));
+    window.resize((w + s - 1).div_euclid(s).max(1), (h + s - 1).div_euclid(s).max(1));
+}
+
+/// Newer Hyprland draws a window over a fullscreen one again once it moves: off by a few pixels
+/// and back. Unmapping it instead would take the keyboard from the keys window.
+fn lift(label: &str) {
+    let label = label.to_string();
+    glib::timeout_add_local_once(Duration::from_millis(50), move || {
+        let at = |nudge: i32| {
+            PROGRAMS.with(|p| {
+                if let Some(prog) = p.borrow().get(&label) {
+                    let [x, y, w, h] = prog.frame.get();
+                    fit(&prog.window, [x + nudge, y, w, h]);
+                }
+            })
+        };
+        // Far enough to count at any window scale.
+        at(16);
+        at(0);
+    });
+}
+
+/// Hyprland 0.56 reads a move against the window's monitor. Older ones read a move right and a
+/// new map wrong.
+static HYPR_REMAPS: LazyLock<bool> = LazyLock::new(|| crate::cast::hypr::version().is_some_and(|v| v >= (0, 56)));
+
+/// The monitor at a point of GTK's, in the X server's pixels.
+fn monitor_frame(window: &gtk::Window, x: i32, y: i32) -> Option<[i32; 4]> {
+    let s = window.scale_factor().max(1);
+    let m = WidgetExt::display(window).monitor_at_point(x, y)?.geometry();
+    Some([m.x() * s, m.y() * s, m.width() * s, m.height() * s])
+}
+
+/// The keys window of a Wayland game's overlay opened at `x`, `y`: the overlay joins it there.
+fn moved_to(label: &str, x: i32, y: i32) {
+    let told = ["SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"].iter().any(|v| std::env::var_os(v).is_some());
+    PROGRAMS.with(|p| {
+        let mut p = p.borrow_mut();
+        // Opening the keys window can leave the overlay under the game again.
+        if *HYPR_REMAPS && p.get(label).is_some_and(|p| p.xid == 0) {
+            lift(label);
+        }
+        let Some(prog) = p.get_mut(label).filter(|p| p.xid == 0 && !told) else { return };
+        let Some(frame) = monitor_frame(&prog.window, x, y) else { return };
+        prog.screen = Some((x, y));
+        if prog.frame.replace(frame) != frame {
+            fit(&prog.window, frame);
+        }
+    });
+}
+
+/// The monitor holding the middle of `frame`, as its place in the layout.
+fn monitor_under(window: &gtk::Window, [x, y, w, h]: [i32; 4]) -> Option<(i32, i32)> {
+    let s = window.scale_factor().max(1);
+    let m = WidgetExt::display(window).monitor_at_point((x + w / 2).div_euclid(s), (y + h / 2).div_euclid(s))?;
+    Some((m.geometry().x(), m.geometry().y()))
 }
 
 unsafe extern "C" {
@@ -300,7 +393,7 @@ impl Grabber {
 }
 
 thread_local! {
-    static SEND: std::cell::Cell<Option<fn(&FromHost, &[u8])>> = const { std::cell::Cell::new(None) };
+    static SEND: Cell<Option<fn(&FromHost, &[u8])>> = const { Cell::new(None) };
 }
 
 pub fn init(send: fn(&FromHost, &[u8])) {

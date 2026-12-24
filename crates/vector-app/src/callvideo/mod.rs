@@ -45,13 +45,28 @@ pub enum In {
     Link(Bytes),
     LinkClosed,
     Close,
-    Frame { kind: VideoKind, pic: I420, ts_us: u64 },
+    Frame { kind: VideoKind, pic: Arc<I420>, ts_us: u64 },
     Capture { kind: VideoKind, fps: u32, kbps: u32 },
     Stop(VideoKind),
     SourceLost(VideoKind),
     /// A voice call member's picture is on screen (their key, hex; the track's index), or gone.
     Want((String, usize)),
     Unwant((String, usize)),
+}
+
+/// A wait on the page's own clock.
+#[cfg(target_family = "wasm")]
+pub async fn pause(ms: u32) {
+    let _ = wasm_bindgen_futures::JsFuture::from(webjs::sleep(ms)).await;
+}
+
+/// Whether this device can share its screen: what decides if the button is drawn.
+pub fn can_share_screen() -> bool {
+    #[cfg(target_family = "wasm")]
+    let can = webjs::can_share();
+    #[cfg(not(target_family = "wasm"))]
+    let can = !cfg!(target_os = "android");
+    can
 }
 
 /// Microseconds on one clock for every capture.
@@ -79,12 +94,19 @@ pub struct Pic {
     pub image: Arc<RenderImage>,
     pub w: u32,
     pub h: u32,
+    shown: bool,
 }
 
 impl Pic {
+    /// The picture, for the window to draw: from here on it must be told when it goes.
+    pub fn show(&mut self) -> Arc<RenderImage> {
+        self.shown = true;
+        self.image.clone()
+    }
+
     fn new(w: u32, h: u32, bgra: Vec<u8>) -> Option<Self> {
         let buf = image::RgbaImage::from_raw(w, h, bgra)?;
-        Some(Self { image: Arc::new(RenderImage::new(vec![image::Frame::new(buf)])), w, h })
+        Some(Self { image: Arc::new(RenderImage::new(vec![image::Frame::new(buf)])), w, h, shown: false })
     }
 }
 
@@ -100,8 +122,23 @@ pub struct Pictures {
     pub members: HashMap<(String, usize), Pic>,
     /// Captures that ended from outside (a camera unplugged).
     pub lost: Vec<VideoKind>,
-    /// Replaced pictures, for the window to let go of.
+    /// Replaced pictures the window was shown, for it to let go of.
     pub retired: Vec<Arc<RenderImage>>,
+}
+
+impl Pictures {
+    /// Lets a replaced picture go. A window that isn't drawing (hidden, covered) takes none, so
+    /// what it was never shown is freed here rather than kept until it draws again.
+    fn retire(&mut self, old: impl IntoIterator<Item = Pic>) {
+        self.retired.extend(old.into_iter().filter(|p| p.shown).map(|p| p.image));
+    }
+
+    /// Every picture held, let go.
+    fn retire_all(&mut self) {
+        let slots: Vec<Pic> = self.peer.iter_mut().chain(&mut self.mine).filter_map(Option::take).collect();
+        let members = std::mem::take(&mut self.members);
+        self.retire(slots.into_iter().chain(members.into_values()));
+    }
 }
 
 pub struct Video {
@@ -259,7 +296,7 @@ impl Video {
         Some(move || camera::open(kind, tx))
     }
 
-    pub fn screen_opener(&self, target: screen::Target) -> Option<impl FnOnce() -> Result<Capture, String> + Send + 'static> {
+    pub fn screen_opener(&self, target: screen::Target) -> Option<impl FnOnce() -> Result<Option<Capture>, String> + Send + 'static> {
         let tx = self.tx.clone()?;
         Some(move || screen::open(target, tx))
     }

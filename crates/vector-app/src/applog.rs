@@ -49,14 +49,56 @@ pub fn read() -> Option<String> {
 #[cfg(not(target_family = "wasm"))]
 pub fn append(line: &str) {
     let Some(path) = FILE.get() else { return };
+    // One writer: a trim racing an append drops lines.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(existing) = std::fs::read_to_string(path) {
         let lines: Vec<&str> = existing.lines().collect();
         if lines.len() > 1000 {
-            let _ = std::fs::write(path, lines[lines.len() - 900..].join("\n"));
+            let _ = std::fs::write(path, lines[lines.len() - 900..].join("\n") + "\n");
         }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{line}");
+        let _ = f.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// A library error can quote a whole relay message: its start and its cause are enough.
+#[cfg(not(target_family = "wasm"))]
+fn clip(message: String) -> String {
+    const HEAD: usize = 240;
+    const TAIL: usize = 120;
+    let chars = message.chars().count();
+    if chars <= HEAD + TAIL {
+        return message;
+    }
+    let at = |n| message.char_indices().nth(n).map_or(message.len(), |(i, _)| i);
+    format!("{}…{}", &message[..at(HEAD)], &message[at(chars - TAIL)..])
+}
+
+/// How long an identical library error stays out of the file: one dead relay retrying would
+/// otherwise push everything else out of it.
+#[cfg(not(target_family = "wasm"))]
+const REPEAT_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct Repeats(std::collections::HashMap<String, std::time::Instant>);
+
+#[cfg(not(target_family = "wasm"))]
+impl Repeats {
+    fn admit(&mut self, message: &str, now: std::time::Instant) -> bool {
+        if self.0.get(message).is_some_and(|at| now.duration_since(*at) < REPEAT_HOLD) {
+            return false;
+        }
+        if self.0.len() >= 256 {
+            self.0.retain(|_, at| now.duration_since(*at) < REPEAT_HOLD);
+            if self.0.len() >= 256 {
+                self.0.clear();
+            }
+        }
+        self.0.insert(message.to_string(), now);
+        true
     }
 }
 
@@ -72,12 +114,11 @@ impl log::Log for Logger {
 
     fn log(&self, record: &log::Record) {
         if record.level() <= log::Level::Error {
-            append(&format!(
-                "[{} ERROR] {}: {}", // i18n-exempt: log format
-                vector_core::logging::timestamp_utc(),
-                record.target(),
-                record.args()
-            ));
+            static SEEN: std::sync::LazyLock<std::sync::Mutex<Repeats>> = std::sync::LazyLock::new(Default::default);
+            let message = clip(format!("{}: {}", record.target(), record.args())); // i18n-exempt: log format
+            if SEEN.lock().unwrap_or_else(|e| e.into_inner()).admit(&message, std::time::Instant::now()) {
+                append(&format!("[{} ERROR] {message}", vector_core::logging::timestamp_utc())); // i18n-exempt: log format
+            }
         }
         if self.0.enabled(record.metadata()) {
             self.0.log(record);
@@ -355,5 +396,28 @@ mod tests {
         assert_eq!(dir, open);
         assert_eq!(std::fs::read(open.join("a.log")).unwrap(), b"since launch");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_repeated_error_is_written_once_per_hold() {
+        let (mut seen, start) = (Repeats::default(), std::time::Instant::now());
+        assert!(seen.admit("relay a: 530", start));
+        assert!(!seen.admit("relay a: 530", start + REPEAT_HOLD / 2));
+        assert!(seen.admit("relay b: 530", start + REPEAT_HOLD / 2));
+        assert!(seen.admit("relay a: 530", start + REPEAT_HOLD));
+        for i in 0..1000 {
+            seen.admit(&i.to_string(), start + REPEAT_HOLD);
+        }
+        assert!(seen.0.len() <= 256);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_long_error_keeps_its_start_and_its_cause() {
+        assert_eq!(clip("short".into()), "short");
+        let out = clip(format!("relay: msg={} error=event expired", "é".repeat(5000)));
+        assert!(out.starts_with("relay: msg=é") && out.ends_with("é error=event expired"));
+        assert_eq!(out.chars().count(), 361);
     }
 }

@@ -13,7 +13,9 @@ use vector_core::{Message, STATE, VectorCore, db};
 use vector_media::services::native_notify;
 use vector_media::services::{NotificationData, strip_content_for_preview};
 
-static FOCUSED: AtomicBool = AtomicBool::new(true);
+// Android can start the client with no window (at boot, or by a push): nothing is in front until
+// one says so, or those notices are dropped as already seen.
+static FOCUSED: AtomicBool = AtomicBool::new(!cfg!(target_os = "android"));
 
 /// A game overlay is up. It takes the notices only while its game is in front.
 static GAME_OVERLAY: AtomicBool = AtomicBool::new(false);
@@ -347,6 +349,34 @@ pub async fn direct(chat_id: &str, msg: &Message) {
     );
 }
 
+/// Someone unlocked the account: what arrived is on screen, so the locked notice goes, whichever
+/// process posted it.
+pub fn unlocked() {
+    #[cfg(target_os = "android")]
+    crate::android::background_sync::cancel_generic_notification_jni(&crate::t::notify_new_message(), "");
+}
+
+/// How long the locked account's watch waits for a push to name what arrived.
+pub const PUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(12);
+
+static PUSH_SPOKE: std::sync::Mutex<Option<web_time::Instant>> = std::sync::Mutex::new(None);
+
+/// A contact's push is giving its own notice.
+#[cfg(target_os = "android")]
+pub fn push_spoke() {
+    *PUSH_SPOKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(web_time::Instant::now());
+}
+
+/// Whether a push already speaks for something the watch saw arrive at `arrived`.
+pub fn push_covers(arrived: web_time::Instant) -> bool {
+    covers(*PUSH_SPOKE.lock().unwrap_or_else(|e| e.into_inner()), arrived)
+}
+
+/// A push can overtake the watch's own relay, so one shortly before the arrival counts.
+fn covers(spoke: Option<web_time::Instant>, arrived: web_time::Instant) -> bool {
+    spoke.is_some_and(|at| at + std::time::Duration::from_secs(10) >= arrived)
+}
+
 /// What a contact's push says, for a phone whose connection was down: their words when their
 /// app sealed some in, else that they wrote.
 #[cfg(target_os = "android")]
@@ -357,6 +387,11 @@ pub async fn pushed(npub: &str, message_id: &str, text: String) {
     }
     let (name, avatar) = known_as(npub).await;
     let body = if text.is_empty() { crate::t::core_notify_sent_you_a_message().to_string() } else { text };
+    // A push late enough that the locked account's watch already spoke: its generic notice goes,
+    // and this one, which names the sender, takes its place.
+    if !dnd() {
+        crate::android::background_sync::cancel_generic_notification_jni(&crate::t::notify_new_message(), npub);
+    }
     show(NotificationData::direct_message(name, body, avatar, npub.to_string()));
 }
 
@@ -411,7 +446,7 @@ pub async fn known_as(npub: &str) -> (String, Option<String>) {
 }
 
 /// A Community message rings by its channel's level: everything, or only a ping (an
-/// @mention, a reply to us, a standing Role mention, or an allowed @everyone). A blocked or
+/// @mention, a reply to us, a standing Role mention, or an allowed @everyone or live @here). A blocked or
 /// DM-muted sender, or a post its readers collapse, never rings.
 pub async fn community(chat_id: &str, msg: &Message) {
     if msg.xdc_invite.is_some() {
@@ -435,7 +470,7 @@ pub async fn community(chat_id: &str, msg: &Message) {
     if silenced {
         return;
     }
-    let everyone = msg.mentions_everyone()
+    let everyone = msg.calls_everyone()
         && notify::everyone_allowed(Some(&community_id))
         && VectorCore
             .member_has_permission(&community_id, sender_npub, vector_core::community::roles::Permissions::MENTION_EVERYONE)
@@ -572,6 +607,22 @@ pub fn web_offer_due() -> bool {
     }
     super::prefs::set_sql("web_notif_prompted", "true".into());
     true
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_push_speaks_for_arrivals_around_it() {
+        let arrived = web_time::Instant::now();
+        let secs = Duration::from_secs;
+        assert!(!covers(None, arrived));
+        assert!(covers(Some(arrived + PUSH_GRACE), arrived));
+        assert!(covers(Some(arrived - secs(5)), arrived));
+        assert!(!covers(Some(arrived - secs(30)), arrived));
+    }
 }
 
 #[cfg(test)]

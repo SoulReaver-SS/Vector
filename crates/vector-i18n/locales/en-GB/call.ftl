@@ -61,6 +61,8 @@ call-quality-excellent = Excellent
 call-quality-good = Good
 call-quality-fair = Fair
 call-quality-poor = Poor
+# Tooltip on a red dot by someone's picture over a game.
+call-weak-connection = Connection is slow or losing packets
 
 ## The connection panel. Section headings are shown in capitals.
 
@@ -144,6 +146,8 @@ call-window-change = Change…
 # Whether the shared window's sound goes with it.
 call-sound = Sound
 call-sound-sharing = Sharing
+call-share-window-audio = Share window audio
+call-share-system-audio = Share system audio
 call-sound-not-shared = Not shared
 call-sound-permission = System permission required
 call-sound-unavailable = Not offered by this window
@@ -153,6 +157,10 @@ call-their-screen = Their screen
 ## Choosing what to share
 
 call-share-unavailable = Screen sharing is not available on this system
+# On Linux. PipeWire and xdg-desktop-portal are names of programs.
+call-share-needs-portal = Screen sharing on this desktop needs PipeWire and xdg-desktop-portal
+# On Linux, before the desktop shows its own dialog of screens and windows.
+call-share-desktop-asks = Your desktop will ask which screen or window to share.
 call-share-entire-screen = Entire screen
 # $number counts the screens from 1.
 call-share-screen = Screen { $number }

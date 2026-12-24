@@ -106,6 +106,11 @@ pub async fn set_video(kind: vector_core::calls::wire::VideoKind, on: bool) -> R
     vector_core::db::scoped(session::set_video(kind, on)).await
 }
 
+/// Why the peer couldn't see a picture of ours, if they couldn't.
+pub fn can_send_video() -> Result<(), String> {
+    session::can_send_video()
+}
+
 /// The panel's quality and frame rate for a picture; None leaves it to the ladder.
 pub fn set_video_prefs(kind: vector_core::calls::wire::VideoKind, rung: Option<u32>, fps: Option<u32>) -> Result<(), String> {
     session::set_video_prefs(kind, rung.map(|r| r as usize), fps)
@@ -114,4 +119,10 @@ pub fn set_video_prefs(kind: vector_core::calls::wire::VideoKind, rung: Option<u
 /// The shared screen's sound, captured by this platform itself.
 pub async fn set_share_audio(on: bool) -> Result<(), String> {
     vector_core::db::scoped(session::set_share_audio(on, true)).await
+}
+
+/// The sound of what was just picked: its source, and whether it goes out.
+pub async fn share_sound(source: vector_core::calls::share::ShareSource, on: bool) -> Result<(), String> {
+    session::set_share_source(source);
+    set_share_audio(on).await
 }

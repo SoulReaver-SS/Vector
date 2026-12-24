@@ -659,11 +659,10 @@ impl FilePreview {
         self.compressed.clone().filter(|_| o.compress && !o.keep_metadata)
     }
 
-    /// Taken out of the composer, or sent: its encode stops and its clip goes.
+    /// Taken out of the composer: its encode stops and its clip goes. By its own flag, not its
+    /// path: the same file can be staged twice.
     pub fn discard(&mut self) {
-        if !self.outgoing().compress {
-            self.stop_compressing();
-        }
+        self.cancel.store(true, Ordering::Relaxed);
         self.forget_clip();
     }
 
@@ -1592,5 +1591,38 @@ fn tree_rows(
                 )
                 .into_any_element(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_removed_tile_stops_its_compression_and_frees_the_result(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grain.png");
+        image::RgbImage::from_fn(900, 900, |x, y| {
+            let n = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503).rotate_left(13);
+            image::Rgb([n as u8, (n >> 8) as u8, (n >> 16) as u8])
+        })
+        .save(&path)
+        .unwrap();
+        let result = |p: &FilePreview| p.compressed.as_ref().expect("compression offered").peek().expect("finished").clone();
+
+        let tile = cx.new(|cx| FilePreview::staged(path.clone(), String::new(), cx));
+        cx.run_until_parked();
+        let held = tile.update(cx, |p, _| Arc::downgrade(&result(p).expect("compressed").bytes));
+        assert!(held.upgrade().is_some());
+        tile.update(cx, |p, _| p.discard());
+        // Released as an update ends.
+        cx.update(|_| drop(tile));
+        cx.run_until_parked();
+        assert!(held.upgrade().is_none(), "the compressed copy outlived its tile");
+
+        let tile = cx.new(|cx| FilePreview::staged(path, String::new(), cx));
+        tile.update(cx, |p, _| p.discard());
+        cx.run_until_parked();
+        tile.update(cx, |p, _| assert!(result(p).is_none(), "the compression ran on"));
     }
 }

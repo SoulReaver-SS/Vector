@@ -93,21 +93,29 @@ fn init() -> Result<(), String> {
     INIT.get_or_init(|| {
         ffmpeg::init().map_err(err("ffmpeg init"))?;
         ffmpeg::log::set_level(ffmpeg::log::Level::Error);
-        // MediaCodec is a Java API: FFmpeg reaches it through the app's JavaVM.
         #[cfg(target_os = "android")]
-        {
-            if !crate::android::utils::context_registered() {
-                return Err("video: Android context not registered".into());
-            }
-            let vm = ndk_context::android_context().vm();
-            // SAFETY: the JavaVM outlives the process's use of FFmpeg.
-            if unsafe { ffmpeg::ffi::av_jni_set_java_vm(vm, std::ptr::null_mut()) } < 0 {
-                return Err("video: FFmpeg refused the JavaVM".into());
-            }
-        }
+        register_java_vm()?;
         Ok(())
     })
     .clone()
+}
+
+/// MediaCodec is a Java API: FFmpeg reaches it through the app's JavaVM.
+#[cfg(target_os = "android")]
+pub(super) fn register_java_vm() -> Result<(), String> {
+    // Declared here: the bindings leave libavcodec/jni.h out.
+    unsafe extern "C" {
+        fn av_jni_set_java_vm(vm: *mut std::ffi::c_void, log_ctx: *mut std::ffi::c_void) -> std::ffi::c_int;
+    }
+    if !crate::android::utils::context_registered() {
+        return Err("video: Android context not registered".into());
+    }
+    let vm = ndk_context::android_context().vm();
+    // SAFETY: the JavaVM outlives the process's use of FFmpeg.
+    if unsafe { av_jni_set_java_vm(vm, std::ptr::null_mut()) } < 0 {
+        return Err("video: FFmpeg refused the JavaVM".into());
+    }
+    Ok(())
 }
 
 /// The first encoder this build and device provide.
@@ -289,7 +297,7 @@ pub fn compress(input: &Path, output: &Path, quality: Quality, cancel: &AtomicBo
     let mut decoded = frame::Video::empty();
     let mut last_pts: Option<i64> = None;
     for (stream, mut packet) in ictx.packets() {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || crate::shared::cancel::check().is_err() {
             return Err("video compression cancelled".into());
         }
         let si = stream.index();
@@ -700,6 +708,24 @@ mod tests {
             assert!(steps.windows(2).all(|w| w[0] <= w[1]) && steps.last() == Some(&1.0), "progress runs to 1");
         }
         }
+    }
+
+    #[test]
+    #[ignore = "needs VIDEO_FIXTURES and an FFmpeg with an encoder"]
+    fn taking_a_video_back_stops_its_compression_midway() {
+        let dir = std::path::PathBuf::from(std::env::var("VIDEO_FIXTURES").unwrap());
+        let p = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).next().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let mut reached = 0.0;
+        let result = crate::shared::cancel::scoped(flag.clone(), || {
+            compress(&p, &out.path().join("x.mp4"), Quality::Small, &AtomicBool::new(false), |f| {
+                reached = f;
+                flag.store(true, Ordering::Relaxed);
+            })
+        });
+        assert!(result.is_err_and(|e| e.contains("cancelled")));
+        assert!(reached < 0.5, "went on to {reached}");
     }
 
     #[test]
