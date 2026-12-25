@@ -3,6 +3,8 @@
 > **Unofficial fork: pets inside Vector.** This branch adds a pet that flies around inside Vector's own window.
 > **[Watch the demo video](https://github.com/SoulReaver-SS/Vector/releases/download/pet-demo/pet-demo.mp4)** (76 seconds, 11 MB, with sound)
 >
+> **[How it works, how to make your own pet, and how to build it](docs/pets.md)**
+>
 > The robot in the video is a fan project, not affiliated with or endorsed by the owners of the game it comes from. Its pictures and sounds are not in this repository: Vector loads a pet from a folder on your PC, so it can be any character.
 
 <p align="center">

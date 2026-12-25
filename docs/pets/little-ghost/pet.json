@@ -1,0 +1,11 @@
+{
+  "name": "Little Ghost",
+  "size": 90,
+  "cell": 128,
+  "headings": 3,
+  "phases": 4,
+  "spin": 8,
+  "frames": "ghost_{heading}_{phase}.png",
+  "looks": { "calm": "n" },
+  "eye": [[64, 56], [64, 56], [64, 56]]
+}
