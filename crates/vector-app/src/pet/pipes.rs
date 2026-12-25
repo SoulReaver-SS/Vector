@@ -681,7 +681,7 @@ pub mod tests {
         let straight = (size * size) as u16 - 21 - 2;
         covered.extend([(Tile::StraightH, straight / 2), (Tile::StraightV, straight - straight / 2)]);
         Rules {
-            name: "One".into(),
+            name: "one".into(),
             size,
             first: 8.,
             normal: 5.,
