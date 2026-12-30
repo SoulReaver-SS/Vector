@@ -573,7 +573,7 @@ pub struct Theme {
     swatch: &'static [u32],
 }
 
-pub const THEMES: [Theme; 7] = [
+pub const THEMES: [Theme; 8] = [
     Theme {
         value: "vector",
         label: "Vector", // i18n-exempt: a theme is named, not described
@@ -608,6 +608,11 @@ pub const THEMES: [Theme; 7] = [
         value: "cyberpunk",
         label: "Neon", // i18n-exempt: a theme is named, not described
         swatch: &[0x8bf2f0, 0xe46aad],
+    },
+    Theme {
+        value: "void",
+        label: "Event Horizon", // i18n-exempt: a theme is named, not described
+        swatch: &[0x3a3a3a, 0x000000],
     },
 ];
 
@@ -1277,11 +1282,16 @@ fn theme_rows(s: &Settings, on: &OnAct) -> AnyElement {
 }
 
 fn composer_row(s: &Settings, on: &OnAct) -> AnyElement {
+    let named = THEMES.iter().find(|t| t.value == s.look.theme && t.value != "vector");
     let chips = crate::theme::COMPOSERS.iter().map(|(id, colour)| {
+        let (name, colour) = match named {
+            Some(t) if *id == "green" => (t.label.into(), crate::theme::own_composer()),
+            _ => (composer_name(id), *colour),
+        };
         colour_chip(
             format!("composer-colour-{id}").into(),
-            composer_name(id),
-            *colour,
+            name,
+            colour,
             *id == "green",
             s.look.composer == *id,
             click(on, move || Act::ComposerColour(id)),
@@ -1911,10 +1921,7 @@ fn display_block(s: &Settings, on: &OnAct) -> AnyElement {
         }
         col = col.child(row(s, t.key, on, true));
         if t.key == "send_on_enter" {
-            if s.look.theme == "vector" {
-                col = col.child(composer_row(s, on));
-            }
-            col = col.child(div().mt(px(8.)).mb(px(14.)).child(s.composer_demo.clone()));
+            col = col.child(composer_row(s, on)).child(div().mt(px(8.)).mb(px(14.)).child(s.composer_demo.clone()));
         }
     }
     col = col.child(text_size_block(s, on));

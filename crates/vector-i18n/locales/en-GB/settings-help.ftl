@@ -175,4 +175,4 @@ settings-help-theme-device = Use Device Theme
 settings-help-theme-sync = Sync Theme to All Devices
     .text = When enabled, <b>every device on your account wears the same theme</b>, following whichever change was made last. Turning it off lets each device keep its own.<br><br>The setting is encrypted, so only you can read it.
 settings-help-composer-colour = Composer Colour
-    .text = The colour around the <b>message box and focused fields</b> on the Vector theme.<br><br><b>Vector Green</b> is the original.
+    .text = The colour around the <b>message box and focused fields</b>, on any theme.<br><br>The first is the theme's own.

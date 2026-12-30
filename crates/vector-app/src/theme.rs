@@ -105,10 +105,16 @@ pub fn group_face() -> &'static str {
     if on_paper() { "icons/group-placeholder-paper.svg" } else { "icons/group-placeholder.svg" }
 }
 
-/// The composer colours Vector's theme offers, the first its own green.
+/// The composer colours every theme offers. The first, `green`, is whatever the theme itself wears.
 pub const COMPOSERS: [(&str, u32); 6] =
     [("green", 0x59fcb3), ("white", 0xd9d9d9), ("grey", 0x464646), ("slate", 0x333333), ("charcoal", 0x171717), ("black", 0x030303)];
 static COMPOSER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWN_COMPOSER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(COMPOSERS[0].1);
+
+/// The composer colour the chosen theme brings, whatever is picked over it.
+pub fn own_composer() -> u32 {
+    OWN_COMPOSER.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// A focused field's border stays visible however dark the colour chosen.
 fn focus_of(v: u32) -> u32 {
@@ -157,7 +163,7 @@ pub fn hex(v: u32) -> u32 {
 }
 
 /// The Tauri themes' stylesheets, read at build time so both clients wear the same colours.
-const SHEETS: [(&str, &str); 7] = [
+const SHEETS: [(&str, &str); 8] = [
     ("vector", include_str!("../shared/ui/themes/vector/dark.css")),
     ("cyberpunk", include_str!("../shared/ui/themes/cyberpunk/dark.css")),
     ("monero", include_str!("../shared/ui/themes/monero/dark.css")),
@@ -165,6 +171,7 @@ const SHEETS: [(&str, &str); 7] = [
     ("satoshi", include_str!("../shared/ui/themes/satoshi/dark.css")),
     ("chatstr", include_str!("../shared/ui/themes/chatstr/dark.css")),
     ("gifverse", include_str!("../shared/ui/themes/gifverse/dark.css")),
+    ("void", include_str!("../shared/ui/themes/void/dark.css")),
 ];
 
 /// Wear theme `name` (a Tauri theme id; unknown ones wear Vector). Returns whether it changed.
@@ -173,12 +180,16 @@ pub fn set_theme(name: &str) -> bool {
     set_look(name, composer, gpui::shade_ground())
 }
 
-/// Wear theme `name` over `ground` (see `gpui::set_shade`), and on Vector's theme the composer
-/// colour `composer`. Returns whether anything changed: windows redraw whole if so.
+/// Wear theme `name` with the composer colour `composer`, and on Vector's theme over `ground`
+/// (see `gpui::set_shade`). Returns whether anything changed: windows redraw whole if so.
 pub fn set_look(name: &str, composer: &str, ground: Option<u32>) -> bool {
     let (id, css) = SHEETS.iter().find(|(id, _)| *id == name).copied().unwrap_or(SHEETS[0]);
     let picked = COMPOSERS.iter().position(|(c, _)| *c == composer).unwrap_or(0);
-    let ground = ground.filter(|_| id == "vector");
+    let ground = match id {
+        "vector" => ground,
+        "void" => Some(0x000000),
+        _ => None,
+    };
     let mut chosen = CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
     if *chosen == id && COMPOSER.load(std::sync::atomic::Ordering::Relaxed) == picked && gpui::shade_ground() == ground {
         return false;
@@ -186,14 +197,9 @@ pub fn set_look(name: &str, composer: &str, ground: Option<u32>) -> bool {
     *chosen = id;
     COMPOSER.store(picked, std::sync::atomic::Ordering::Relaxed);
     gpui::set_shade(ground);
-    let mut values = palette(css);
-    if id == "vector" && picked != 0 {
-        let colour = COMPOSERS[picked].1;
-        for (token, v) in [(INPUT_FROM, colour), (INPUT_TO, colour), (FOCUS, focus_of(colour))] {
-            values[(token - TOKEN) as usize] = v;
-        }
-    }
-    for (slot, v) in PALETTE.iter().zip(values) {
+    let own = palette(css);
+    OWN_COMPOSER.store(own[(INPUT_FROM - TOKEN) as usize], std::sync::atomic::Ordering::Relaxed);
+    for (slot, v) in PALETTE.iter().zip(with_composer(own, picked)) {
         slot.store(v, std::sync::atomic::Ordering::Relaxed);
     }
     let vars = vars(css);
@@ -204,10 +210,21 @@ pub fn set_look(name: &str, composer: &str, ground: Option<u32>) -> bool {
             .unwrap_or_default();
         if s.len() > 2 { s } else { Vec::new() }
     };
-    *STOPS.lock().unwrap_or_else(|e| e.into_inner()) = [many(".input-box"), many(".progress-bar-fill")];
+    *STOPS.lock().unwrap_or_else(|e| e.into_inner()) = [if picked == 0 { many(".input-box") } else { Vec::new() }, many(".progress-bar-fill")];
     *BACKDROP.lock().unwrap_or_else(|e| e.into_inner()) = backdrop_of(id, css);
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
+}
+
+/// `values` with the composer colour at `picked` over the theme's own.
+fn with_composer(mut values: [u32; TOKENS], picked: usize) -> [u32; TOKENS] {
+    if picked != 0 {
+        let colour = COMPOSERS[picked].1;
+        for (token, v) in [(INPUT_FROM, colour), (INPUT_TO, colour), (FOCUS, focus_of(colour))] {
+            values[(token - TOKEN) as usize] = v;
+        }
+    }
+    values
 }
 
 /// A gradient's stops with their places, unplaced ones spread evenly as CSS does.
@@ -315,6 +332,10 @@ fn palette(css: &str) -> [u32; TOKENS] {
         }
     }
     out[(INPUT_TO - TOKEN) as usize] = out[(ACCENT_DEEP - TOKEN) as usize];
+    // A frame apart from `.input-box`, whose end also colours the titles.
+    let frame = var("composer-frame");
+    set(&mut out, INPUT_FROM, frame);
+    set(&mut out, INPUT_TO, frame);
     out
 }
 
@@ -480,6 +501,10 @@ mod tests {
                 ("toggle end", contrast(hex(TOGGLE_TO), 0x030303), 3.),
                 ("title gradient end", contrast(hex(ACCENT_DEEP), 0x030303), 4.5),
             ] {
+                // Event Horizon's composer has no frame on purpose.
+                if id == "void" && name.starts_with("input") {
+                    continue;
+                }
                 assert!(got >= want, "{id}: {name} {got:.2} < {want}");
             }
         }
@@ -490,6 +515,33 @@ mod tests {
         }
         for grey in [LIST_TIME, CHROME_HELP] {
             assert!(contrast(grey, HOVER) >= 4.5, "{grey:06x}");
+        }
+    }
+
+    #[test]
+    fn a_composer_colour_goes_over_every_theme_and_touches_nothing_else() {
+        for (id, css) in SHEETS {
+            let own = palette(css);
+            assert_eq!(with_composer(own, 0), own, "{id}: the first is the theme's own");
+            for picked in 1..COMPOSERS.len() {
+                let worn = with_composer(own, picked);
+                for i in 0..TOKENS {
+                    let want = match TOKEN + i as u32 {
+                        INPUT_FROM | INPUT_TO => COMPOSERS[picked].1,
+                        FOCUS => focus_of(COMPOSERS[picked].1),
+                        _ => own[i],
+                    };
+                    assert_eq!(worn[i], want, "{id}: {} token {i}", COMPOSERS[picked].0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn event_horizon_has_no_hue_but_danger() {
+        let p = palette(SHEETS.iter().find(|(id, _)| *id == "void").unwrap().1);
+        for (i, v) in p.iter().enumerate().filter(|(i, _)| *i != (DANGER - TOKEN) as usize) {
+            assert!((v >> 16) & 0xff == (v >> 8) & 0xff && (v >> 8) & 0xff == v & 0xff, "token {i}: {v:06x}");
         }
     }
 
