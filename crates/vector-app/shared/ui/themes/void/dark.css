@@ -1,0 +1,24 @@
+:root {
+  --primary-color: #E6E6E6;
+  --accent-color: #FFFFFF;
+  --badge-ink: #000000;
+  --toggle-knob: #000000;
+  --icon-color-primary: #E6E6E6;
+  --composer-frame: #000000;
+}
+
+.input-box {
+  background: #8A8A8A;
+}
+
+.progress-bar-fill {
+  background: linear-gradient(90deg, #8A8A8A, #E6E6E6);
+}
+
+input[type="checkbox"]:checked + .neon-toggle {
+  background: linear-gradient(90deg, #8A8A8A, #E6E6E6);
+}
+
+.file-preview-btn-send {
+  background: linear-gradient(90deg, #B2B2B2, #E6E6E6);
+}
